@@ -16,7 +16,7 @@ fn main() {
     resource.set("OriginalFilename", "folio-fold.exe");
     resource.set(
         "LegalCopyright",
-        "Released into the public domain under the Unlicense",
+        "Copyright (c) 2026 Prisma Chill. MIT License.",
     );
     resource
         .compile()

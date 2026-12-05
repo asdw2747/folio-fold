@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-**FolioFold 1.0.0** is released under the Unlicense. See [`LICENSE`](LICENSE).
+**FolioFold 1.1.0** is released under the MIT License, copyright © 2026 Prisma Chill. See [`LICENSE`](LICENSE).
 
 FolioFold is a native Rust desktop application. It statically links the Rust crates listed below and bundles the default egui font set plus the FolioFold application icon in the application binary. It does not invoke external PDF tools; all PDF parsing, page embedding, imposition, and writing are performed in-process by `lopdf`.
 
@@ -357,7 +357,7 @@ The GUI uses the default fonts shipped by `epaint_default_fonts` 0.37.0 (part of
 | emoji-icon-font | MIT | `LICENSES/emoji-icon-font-MIT.txt` |
 | egui-icons | egui MIT / Apache-2.0 | `LICENSES/MIT.txt`, `LICENSES/Apache-2.0.txt` |
 
-The FolioFold application icon (`assets/icon.svg`, `assets/icon.png`, `assets/icon.ico`) is original FolioFold artwork and is released with the rest of the project under the Unlicense. The PNG is embedded with `include_bytes!`; the Windows icon is embedded as a PE resource at build time. No external icon file is required at runtime.
+The FolioFold application icon (`assets/icon.svg`, `assets/icon.png`, `assets/icon.ico`) is original FolioFold artwork and is released with the rest of the project under the MIT License. The PNG is embedded with `include_bytes!`; the Windows icon is embedded as a PE resource at build time. No external icon file is required at runtime.
 
 ## License choices and special notices
 

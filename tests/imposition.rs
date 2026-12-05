@@ -3,10 +3,11 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-use folio_fold::impose::{BindingMode, DuplexFlip};
+use folio_fold::impose::{build_plan, BindingMode, DuplexFlip};
 use folio_fold::layout::{LayoutSettings, ScaleMode};
 use folio_fold::pdf::{
-    export_imposed_pdf, export_imposed_pdf_with_cancel, ExportSettings, SourceInfo,
+    export_imposed_pdf, export_imposed_pdf_with_cancel, export_signature_pdfs,
+    signature_file_specs, ExportSettings, SourceInfo,
 };
 use lopdf::{dictionary, Dictionary, Document, Object, Stream};
 use tempfile::TempDir;
@@ -187,6 +188,118 @@ fn form_order_by_page(path: &Path) -> Vec<Vec<u32>> {
         output.push(names);
     }
     output
+}
+
+fn pdf_title(path: &Path) -> String {
+    let document = Document::load(path).expect("load imposed PDF");
+    let info = document
+        .trailer
+        .get(b"Info")
+        .and_then(Object::as_reference)
+        .and_then(|id| document.get_dictionary(id))
+        .expect("info dictionary");
+    let bytes = info
+        .get(b"Title")
+        .and_then(Object::as_str)
+        .expect("title string");
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_be_bytes(*pair))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(bytes).to_string()
+    }
+}
+
+#[test]
+fn separate_signature_export_splits_and_names_files() {
+    let temp = TempDir::new().unwrap();
+    let source = temp.path().join("My Book.pdf");
+    let directory = temp.path().join("signature-pdfs");
+    make_source_pdf(&source, 20, None);
+
+    let settings = export_settings(BindingMode::Signatures, 8, DuplexFlip::ShortEdge, false);
+    let plan = build_plan(BindingMode::Signatures, 8, 20, DuplexFlip::ShortEdge);
+    let specs = signature_file_specs(&source, "My Book", &plan, &directory);
+    assert_eq!(
+        specs[0].path.file_name().unwrap().to_string_lossy(),
+        "My_Book_sig_01_pp_1-8.pdf"
+    );
+    assert_eq!(
+        specs[2].path.file_name().unwrap().to_string_lossy(),
+        "My_Book_sig_03_pp_17-20.pdf"
+    );
+
+    let report = export_signature_pdfs(&source, &directory, &settings, false)
+        .expect("export separate signatures");
+    assert_eq!(report.signatures, 3);
+    assert_eq!(report.files.len(), 3);
+    assert_eq!(report.sheets, 6);
+    assert_eq!(report.output_pages, 12);
+    assert!(report
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("4 blank")));
+
+    let expected_names = [
+        "My_Book_sig_01_pp_1-8.pdf",
+        "My_Book_sig_02_pp_9-16.pdf",
+        "My_Book_sig_03_pp_17-20.pdf",
+    ];
+    let expected_forms = [8, 8, 4];
+    for ((path, expected_name), expected_form_count) in
+        report.files.iter().zip(expected_names).zip(expected_forms)
+    {
+        assert_eq!(path.file_name().unwrap().to_string_lossy(), expected_name);
+        let (pages, boxes, forms, labels) = inspect_output(path);
+        assert_eq!(pages, 4);
+        assert_eq!(forms, expected_form_count);
+        assert_eq!(labels.len(), expected_form_count);
+        assert!(boxes
+            .iter()
+            .all(|media_box| (media_box[2] - 792.0).abs() < 0.5
+                && (media_box[3] - 612.0).abs() < 0.5));
+        let title = pdf_title(path);
+        assert!(title.contains("Signature"));
+        assert!(title.contains("pp."));
+    }
+    assert!(pdf_title(&report.files[0]).contains("Signature 01 of 03 (pp. 1–8)"));
+    assert!(pdf_title(&report.files[2]).contains("Signature 03 of 03 (pp. 17–20)"));
+}
+
+#[test]
+fn signature_export_pads_final_signature_and_handles_collisions() {
+    let temp = TempDir::new().unwrap();
+    let source = temp.path().join("novelette.pdf");
+    let directory = temp.path().join("signatures");
+    make_source_pdf(&source, 17, None);
+    let settings = export_settings(BindingMode::Signatures, 16, DuplexFlip::ShortEdge, false);
+    let plan = build_plan(BindingMode::Signatures, 16, 17, DuplexFlip::ShortEdge);
+    let specs = signature_file_specs(&source, "Novelette", &plan, &directory);
+    assert_eq!(
+        specs[1].path.file_name().unwrap().to_string_lossy(),
+        "novelette_sig_02_pp_17-17.pdf"
+    );
+
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(&specs[0].path, b"do not replace").unwrap();
+    let error = export_signature_pdfs(&source, &directory, &settings, false)
+        .expect_err("collision must require confirmation");
+    assert!(format!("{error:#}").contains("already exist"));
+    assert_eq!(std::fs::read(&specs[0].path).unwrap(), b"do not replace");
+
+    let report =
+        export_signature_pdfs(&source, &directory, &settings, true).expect("confirmed overwrite");
+    assert_eq!(report.signatures, 2);
+    let final_file = &report.files[1];
+    let (pages, _, forms, _) = inspect_output(final_file);
+    assert_eq!(pages, 8);
+    assert_eq!(forms, 1);
+    assert!(pdf_title(final_file).contains("(pp. 17–17)"));
 }
 
 #[test]

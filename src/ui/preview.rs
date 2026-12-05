@@ -589,7 +589,7 @@ fn draw_empty_state(
 }
 
 fn draw_busy_overlay(app: &FolioFoldApp, painter: &egui::Painter, canvas: Rect) {
-    if !(app.loading || app.exporting) {
+    if !(app.loading || app.exporting || app.exporting_signatures) {
         return;
     }
     let rect = Rect::from_center_size(canvas.center(), Vec2::new(290.0, 74.0));
@@ -605,6 +605,8 @@ fn draw_busy_overlay(app: &FolioFoldApp, painter: &egui::Painter, canvas: Rect) 
         egui::Align2::CENTER_CENTER,
         if app.loading {
             "Reading page tree…"
+        } else if app.exporting_signatures {
+            "Building signature PDFs…"
         } else {
             "Building physical sheets…"
         },

@@ -32,7 +32,12 @@ pub fn header(app: &mut FolioFoldApp, ui: &mut egui::Ui) {
                     theme::ACCENT_DIM,
                     theme::ACCENT,
                 );
-                badge(ui, "UNLICENSE", Color32::from_rgb(34, 45, 62), theme::MUTED);
+                badge(
+                    ui,
+                    "MIT LICENSE",
+                    Color32::from_rgb(34, 45, 62),
+                    theme::MUTED,
+                );
             });
             ui.label(
                 RichText::new("PDF imposition and signature layout for physical bookbinding")
@@ -123,7 +128,7 @@ fn header_stat(ui: &mut egui::Ui, label: &str, value: &str) {
 pub fn status_bar(app: &mut FolioFoldApp, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         ui.add_space(3.0);
-        if app.loading || app.exporting {
+        if app.loading || app.exporting || app.exporting_signatures {
             ui.add(egui::Spinner::new().size(12.0).color(theme::ACCENT));
         } else {
             ui.painter().circle_filled(

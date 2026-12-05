@@ -191,6 +191,28 @@ pub struct ExportReport {
     pub warnings: Vec<String>,
 }
 
+#[derive(Clone, Debug)]
+pub struct SignatureFileSpec {
+    pub signature: u32,
+    pub total_signatures: u32,
+    pub first_page: u32,
+    pub last_page: u32,
+    pub path: PathBuf,
+    pub document_title: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct SignatureExportReport {
+    pub directory: PathBuf,
+    pub files: Vec<PathBuf>,
+    pub signatures: usize,
+    pub sheets: usize,
+    pub output_pages: usize,
+    pub bytes: u64,
+    pub duration_ms: u128,
+    pub warnings: Vec<String>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PageSet {
     Both,
@@ -350,32 +372,23 @@ pub fn export_imposed_pdf_with_cancel(
         bail!("There are no pages to impose.");
     }
 
-    let mut warnings = plan.warnings.clone();
-    if let Some(expected) = settings.source_fingerprint.as_ref() {
-        let current = SourceFingerprint::from_path(source_path);
-        if current.as_ref() != Some(expected) {
-            warnings.push(
-                "The source PDF changed after it was loaded; the preview and this export may \
-                 differ. Reload the PDF to refresh the preview."
-                    .to_string(),
-            );
-        }
-    }
-    if exact_pages_overflow(
-        settings.mode,
-        &plan,
-        &settings.layout,
-        &loaded.info.page_sizes(),
-    ) {
-        warnings.push(
-            "100% exact scale overflows at least one slot; use Fit to Slot for a guaranteed fit."
-                .to_string(),
-        );
-    }
+    let warnings = export_warnings(&loaded, source_path, &plan, settings);
     if cancel.load(Ordering::Relaxed) {
         bail!("Export cancelled.");
     }
-    let combined = build_document(&loaded, &plan, settings, PageSet::Both, &cancel)?;
+    let combined_title = format!(
+        "{} - FolioFold {} imposition",
+        loaded.info.title,
+        env!("CARGO_PKG_VERSION")
+    );
+    let combined = build_document(
+        &loaded,
+        &plan,
+        settings,
+        PageSet::Both,
+        &combined_title,
+        &cancel,
+    )?;
     let combined_pages = combined.page_count;
     if cancel.load(Ordering::Relaxed) {
         bail!("Export cancelled.");
@@ -394,13 +407,27 @@ pub fn export_imposed_pdf_with_cancel(
         if cancel.load(Ordering::Relaxed) {
             bail!("Export cancelled.");
         }
-        let fronts_doc = build_document(&loaded, &plan, settings, PageSet::Fronts, &cancel)?;
+        let fronts_doc = build_document(
+            &loaded,
+            &plan,
+            settings,
+            PageSet::Fronts,
+            &combined_title,
+            &cancel,
+        )?;
         save_document(fronts_doc.document, &fronts)
             .with_context(|| format!("Could not write {}", fronts.display()))?;
         if cancel.load(Ordering::Relaxed) {
             bail!("Export cancelled.");
         }
-        let backs_doc = build_document(&loaded, &plan, settings, PageSet::Backs, &cancel)?;
+        let backs_doc = build_document(
+            &loaded,
+            &plan,
+            settings,
+            PageSet::Backs,
+            &combined_title,
+            &cancel,
+        )?;
         save_document(backs_doc.document, &backs)
             .with_context(|| format!("Could not write {}", backs.display()))?;
         (Some(fronts), Some(backs))
@@ -418,6 +445,256 @@ pub fn export_imposed_pdf_with_cancel(
         duration_ms: started.elapsed().as_millis(),
         warnings,
     })
+}
+
+/// Build deterministic filenames and metadata titles for per-signature PDFs.
+///
+/// Page ranges describe the logical source pages in each signature; any
+/// trailing flyleaves stay inside the PDF and are not claimed in the filename.
+pub fn signature_file_specs(
+    source_path: &Path,
+    source_title: &str,
+    plan: &ImpositionPlan,
+    output_dir: &Path,
+) -> Vec<SignatureFileSpec> {
+    let total = plan.signatures;
+    if total == 0 || plan.signature_pages == 0 {
+        return Vec::new();
+    }
+    let stem = source_path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_string())
+        .unwrap_or_else(|| "folio-fold".to_string());
+    let base_name = sanitized_base_name(&stem);
+    let width = total.to_string().len().max(2);
+    let mut specs = Vec::with_capacity(total as usize);
+    for signature in 1..=total {
+        let first_page = (signature - 1) * plan.signature_pages + 1;
+        let last_page =
+            (first_page + plan.signature_pages - 1).min(plan.source_pages.max(first_page));
+        let filename =
+            format!("{base_name}_sig_{signature:0width$}_pp_{first_page}-{last_page}.pdf");
+        let document_title = format!(
+            "{source_title} — Signature {signature:0width$} of {total:0width$} (pp. {first_page}–{last_page})"
+        );
+        specs.push(SignatureFileSpec {
+            signature,
+            total_signatures: total,
+            first_page,
+            last_page,
+            path: output_dir.join(filename),
+            document_title,
+        });
+    }
+    specs
+}
+
+/// Return existing paths from a set of signature file specs.
+pub fn existing_signature_files(specs: &[SignatureFileSpec]) -> Vec<PathBuf> {
+    specs
+        .iter()
+        .filter(|spec| spec.path.exists())
+        .map(|spec| spec.path.clone())
+        .collect()
+}
+
+/// Export one standalone imposed PDF per signature.
+///
+/// `overwrite` must be set only after the caller has confirmed replacement of
+/// existing files. Every output PDF uses the same paper, layout, marks, creep,
+/// and padding settings as the combined-book export.
+pub fn export_signature_pdfs(
+    source_path: &Path,
+    output_dir: &Path,
+    settings: &ExportSettings,
+    overwrite: bool,
+) -> Result<SignatureExportReport> {
+    export_signature_pdfs_with_cancel(
+        source_path,
+        output_dir,
+        settings,
+        overwrite,
+        Arc::new(AtomicBool::new(false)),
+    )
+}
+
+/// Signature PDF export with cooperative cancellation.
+pub fn export_signature_pdfs_with_cancel(
+    source_path: &Path,
+    output_dir: &Path,
+    settings: &ExportSettings,
+    overwrite: bool,
+    cancel: Arc<AtomicBool>,
+) -> Result<SignatureExportReport> {
+    let started = Instant::now();
+    if cancel.load(Ordering::Relaxed) {
+        bail!("Export cancelled.");
+    }
+    if output_dir.is_file() {
+        bail!(
+            "The signature output path {} is a file, not a folder.",
+            output_dir.display()
+        );
+    }
+    let loaded = LoadedDocument::load(source_path)?;
+    let source_pages = loaded.page_ids.len() as u32;
+    let plan = build_plan(
+        settings.mode,
+        settings.signature_pages,
+        source_pages,
+        settings.duplex,
+    );
+    if plan.signatures == 0 {
+        bail!("There are no signatures to export.");
+    }
+    let specs = signature_file_specs(source_path, &loaded.info.title, &plan, output_dir);
+    if specs.is_empty() {
+        bail!("There are no signatures to export.");
+    }
+    if specs.iter().any(|spec| spec.path == source_path) {
+        bail!("The signature output folder would overwrite the source PDF.");
+    }
+    let existing = existing_signature_files(&specs);
+    if !existing.is_empty() && !overwrite {
+        let examples = existing
+            .iter()
+            .take(3)
+            .map(|path| path.file_name().unwrap_or_default().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(", ");
+        bail!(
+            "{} signature PDF(s) already exist in {} ({examples}{}). \
+             Confirm overwrite before exporting.",
+            existing.len(),
+            output_dir.display(),
+            if existing.len() > 3 { ", …" } else { "" }
+        );
+    }
+    fs::create_dir_all(output_dir)
+        .with_context(|| format!("Could not create {}", output_dir.display()))?;
+    let warnings = export_warnings(&loaded, source_path, &plan, settings);
+
+    let mut files = Vec::with_capacity(specs.len());
+    let mut sheets = 0usize;
+    let mut output_pages = 0usize;
+    let mut bytes = 0u64;
+    for spec in &specs {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("Export cancelled.");
+        }
+        let mut signature_plan = plan.clone();
+        signature_plan
+            .sheets
+            .retain(|sheet| sheet.signature == spec.signature);
+        if signature_plan.sheets.is_empty() {
+            bail!("Signature {} has no imposed sheets.", spec.signature);
+        }
+        let built = build_document(
+            &loaded,
+            &signature_plan,
+            settings,
+            PageSet::Both,
+            &spec.document_title,
+            &cancel,
+        )?;
+        if cancel.load(Ordering::Relaxed) {
+            bail!("Export cancelled.");
+        }
+        let written = save_document(built.document, &spec.path)
+            .with_context(|| format!("Could not write {}", spec.path.display()))?;
+        sheets += signature_plan.sheets.len();
+        output_pages += built.page_count;
+        bytes = bytes.saturating_add(written);
+        files.push(spec.path.clone());
+    }
+
+    Ok(SignatureExportReport {
+        directory: output_dir.to_path_buf(),
+        files,
+        signatures: specs.len(),
+        sheets,
+        output_pages,
+        bytes,
+        duration_ms: started.elapsed().as_millis(),
+        warnings,
+    })
+}
+
+/// Sanitize a source filename stem for Linux and Windows compatibility.
+pub fn sanitized_base_name(value: &str) -> String {
+    let mut cleaned = String::with_capacity(value.len());
+    for character in value.chars() {
+        if character.is_control()
+            || character.is_whitespace()
+            || matches!(
+                character,
+                '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'
+            )
+        {
+            cleaned.push('_');
+        } else {
+            cleaned.push(character);
+        }
+    }
+    let mut cleaned = cleaned
+        .trim_end_matches(['.', ' ', '_'])
+        .trim_start_matches(['.', ' '])
+        .to_string();
+    if cleaned.is_empty() {
+        cleaned = "folio-fold".to_string();
+    }
+    let reserved_stem = cleaned.split('.').next().unwrap_or("").to_ascii_uppercase();
+    if is_windows_reserved_name(&reserved_stem) {
+        cleaned.insert(0, '_');
+    }
+    let mut cleaned = cleaned.chars().take(80).collect::<String>();
+    cleaned = cleaned.trim_end_matches(['.', ' ', '_']).to_string();
+    if cleaned.is_empty() {
+        "folio-fold".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn is_windows_reserved_name(name: &str) -> bool {
+    matches!(name, "CON" | "PRN" | "AUX" | "NUL")
+        || (name.len() == 4
+            && (name.starts_with("COM") || name.starts_with("LPT"))
+            && name
+                .as_bytes()
+                .last()
+                .is_some_and(|digit| (b'1'..=b'9').contains(digit)))
+}
+
+fn export_warnings(
+    loaded: &LoadedDocument,
+    source_path: &Path,
+    plan: &ImpositionPlan,
+    settings: &ExportSettings,
+) -> Vec<String> {
+    let mut warnings = plan.warnings.clone();
+    if let Some(expected) = settings.source_fingerprint.as_ref() {
+        let current = SourceFingerprint::from_path(source_path);
+        if current.as_ref() != Some(expected) {
+            warnings.push(
+                "The source PDF changed after it was loaded; the preview and this export may \
+                 differ. Reload the PDF to refresh the preview."
+                    .to_string(),
+            );
+        }
+    }
+    if exact_pages_overflow(
+        settings.mode,
+        plan,
+        &settings.layout,
+        &loaded.info.page_sizes(),
+    ) {
+        warnings.push(
+            "100% exact scale overflows at least one slot; use Fit to Slot for a guaranteed fit."
+                .to_string(),
+        );
+    }
+    warnings
 }
 
 fn save_document(mut document: Document, path: &Path) -> Result<u64> {
@@ -443,6 +720,7 @@ fn build_document(
     plan: &ImpositionPlan,
     settings: &ExportSettings,
     page_set: PageSet,
+    document_title: &str,
     cancel: &AtomicBool,
 ) -> Result<BuiltDocument> {
     let mut importer = PdfImporter::new(&loaded.document, &loaded.page_ids, &loaded.geometries);
@@ -525,13 +803,9 @@ fn build_document(
         .dst
         .trailer
         .set("Root", Object::Reference(catalog_id));
-    let title = format!(
-        "{} - FolioFold {} imposition",
-        loaded.info.title,
-        env!("CARGO_PKG_VERSION")
-    );
+    let title = document_title;
     let info_id = importer.dst.add_object(dictionary! {
-        "Title" => pdf_text_string(&title),
+        "Title" => pdf_text_string(title),
         "Producer" => Object::string_literal(format!("FolioFold {}", env!("CARGO_PKG_VERSION"))),
         "Creator" => Object::string_literal("FolioFold"),
     });
@@ -973,6 +1247,73 @@ fn escape_pdf_string(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signature_file_specs_use_clean_names_and_page_ranges() {
+        let plan = build_plan(
+            crate::impose::BindingMode::Signatures,
+            8,
+            20,
+            crate::impose::DuplexFlip::ShortEdge,
+        );
+        let specs = signature_file_specs(
+            Path::new("/tmp/My:Book?.pdf"),
+            "My Book",
+            &plan,
+            Path::new("/tmp/signatures"),
+        );
+        assert_eq!(specs.len(), 3);
+        assert_eq!(
+            specs[0].path.file_name().unwrap().to_string_lossy(),
+            "My_Book_sig_01_pp_1-8.pdf"
+        );
+        assert_eq!(
+            specs[2].path.file_name().unwrap().to_string_lossy(),
+            "My_Book_sig_03_pp_17-20.pdf"
+        );
+        assert_eq!(
+            specs[0].document_title,
+            "My Book — Signature 01 of 03 (pp. 1–8)"
+        );
+    }
+
+    #[test]
+    fn signature_file_specs_pad_index_width_and_final_range() {
+        let plan = build_plan(
+            crate::impose::BindingMode::Signatures,
+            16,
+            17,
+            crate::impose::DuplexFlip::ShortEdge,
+        );
+        let specs = signature_file_specs(Path::new("book.pdf"), "Book", &plan, Path::new("out"));
+        assert_eq!(specs.len(), 2);
+        assert_eq!(
+            specs[1].path.file_name().unwrap().to_string_lossy(),
+            "book_sig_02_pp_17-17.pdf"
+        );
+
+        let large = build_plan(
+            crate::impose::BindingMode::Signatures,
+            4,
+            400,
+            crate::impose::DuplexFlip::ShortEdge,
+        );
+        let specs = signature_file_specs(Path::new("book.pdf"), "Book", &large, Path::new("out"));
+        assert_eq!(specs.len(), 100);
+        assert_eq!(
+            specs[99].path.file_name().unwrap().to_string_lossy(),
+            "book_sig_100_pp_397-400.pdf"
+        );
+    }
+
+    #[test]
+    fn filename_sanitization_handles_windows_reserved_names() {
+        assert_eq!(sanitized_base_name("My:Book?"), "My_Book");
+        assert_eq!(sanitized_base_name("My Book"), "My_Book");
+        assert_eq!(sanitized_base_name("CON"), "_CON");
+        assert_eq!(sanitized_base_name(" .. "), "folio-fold");
+        assert_eq!(sanitized_base_name("AUX"), "_AUX");
+    }
 
     #[test]
     fn rotation_normalization() {

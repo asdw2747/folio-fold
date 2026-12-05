@@ -9,7 +9,10 @@ use eframe::egui;
 
 use crate::impose::{build_plan, BindingMode, DuplexFlip, ImpositionPlan, Side};
 use crate::layout::{LayoutSettings, Orientation, PaperPreset, ScaleMode, Unit};
-use crate::pdf::{export_imposed_pdf_with_cancel, ExportReport, SourceInfo};
+use crate::pdf::{
+    existing_signature_files, export_imposed_pdf_with_cancel, export_signature_pdfs_with_cancel,
+    signature_file_specs, ExportReport, SignatureExportReport, SourceInfo,
+};
 use crate::theme;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -117,10 +120,13 @@ pub struct FolioFoldApp {
     pub logs: VecDeque<String>,
     pub loading: bool,
     pub exporting: bool,
+    pub exporting_signatures: bool,
     pub last_export: Option<ExportReport>,
+    pub last_signature_export: Option<SignatureExportReport>,
     export_cancel: Arc<AtomicBool>,
     load_rx: Option<Receiver<Result<SourceInfo, String>>>,
     export_rx: Option<Receiver<Result<ExportReport, String>>>,
+    signature_export_rx: Option<Receiver<Result<SignatureExportReport, String>>>,
 }
 
 impl FolioFoldApp {
@@ -152,10 +158,13 @@ impl FolioFoldApp {
             logs: VecDeque::new(),
             loading: false,
             exporting: false,
+            exporting_signatures: false,
             last_export: None,
+            last_signature_export: None,
             export_cancel: Arc::new(AtomicBool::new(false)),
             load_rx: None,
             export_rx: None,
+            signature_export_rx: None,
         };
         app.push_log(format!("FolioFold {} ready", env!("CARGO_PKG_VERSION")));
         if let Some(path) = startup_paths.first() {
@@ -165,7 +174,15 @@ impl FolioFoldApp {
     }
 
     pub fn can_export(&self) -> bool {
-        self.source.is_some() && !self.exporting && !self.loading
+        self.source.is_some() && !self.exporting && !self.exporting_signatures && !self.loading
+    }
+
+    pub fn can_export_signatures(&self) -> bool {
+        self.source.is_some()
+            && self.plan.signatures > 1
+            && !self.exporting
+            && !self.exporting_signatures
+            && !self.loading
     }
 
     pub fn current_sheet(&self) -> Option<&crate::impose::PhysicalSheet> {
@@ -279,6 +296,7 @@ impl FolioFoldApp {
         self.load_rx = Some(rx);
         self.loading = true;
         self.last_export = None;
+        self.last_signature_export = None;
         self.set_status(format!("Reading {}…", path.display()));
         self.push_log(format!("Reading {}", path.display()));
     }
@@ -291,6 +309,7 @@ impl FolioFoldApp {
         self.zoom = 1.0;
         self.pan = egui::Vec2::ZERO;
         self.last_export = None;
+        self.last_signature_export = None;
         self.rebuild_plan();
         self.set_status("Source cleared. Drop a PDF to begin again.");
     }
@@ -300,7 +319,7 @@ impl FolioFoldApp {
             self.set_status("Open a PDF before exporting.");
             return;
         };
-        if self.exporting || self.loading {
+        if self.exporting || self.exporting_signatures || self.loading {
             return;
         }
         let stem = source
@@ -333,10 +352,107 @@ impl FolioFoldApp {
         self.start_export_to(path);
     }
 
+    pub fn start_signature_export(&mut self) {
+        let Some(source) = &self.source else {
+            self.set_status("Open a PDF before exporting.");
+            return;
+        };
+        if !self.can_export_signatures() {
+            self.set_status("A separate-signature export needs at least two signatures.");
+            return;
+        }
+        let mut dialog = rfd::FileDialog::new().set_title("Choose a folder for signature PDFs");
+        if let Some(parent) = source.path.parent() {
+            dialog = dialog.set_directory(parent);
+        }
+        let Some(directory) = dialog.pick_folder() else {
+            return;
+        };
+        self.start_signature_export_to(directory);
+    }
+
+    pub fn start_signature_export_to(&mut self, directory: PathBuf) {
+        if !self.can_export_signatures() {
+            self.set_status("A separate-signature export needs at least two signatures.");
+            return;
+        }
+        let Some(source) = self.source.clone() else {
+            return;
+        };
+        let specs = signature_file_specs(&source.path, &source.title, &self.plan, &directory);
+        let existing = existing_signature_files(&specs);
+        let overwrite = !existing.is_empty();
+        if overwrite {
+            let examples = existing
+                .iter()
+                .take(3)
+                .map(|path| path.file_name().unwrap_or_default().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let extra = if existing.len() > 3 { "\n…" } else { "" };
+            let confirmed = rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Warning)
+                .set_title("FolioFold — Existing Signature PDFs")
+                .set_description(format!(
+                    "{} signature PDF(s) already exist in {}:\n\n{examples}{extra}\n\nOverwrite them?",
+                    existing.len(),
+                    directory.display()
+                ))
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .show()
+                == rfd::MessageDialogResult::Yes;
+            if !confirmed {
+                self.set_status("Separate signature export cancelled; existing files were kept.");
+                return;
+            }
+        }
+
+        let export_settings = crate::pdf::ExportSettings {
+            mode: self.settings.mode,
+            signature_pages: self.settings.signature_pages,
+            duplex: self.settings.duplex,
+            layout: self.settings.layout_settings(),
+            separate_front_back: false,
+            source_fingerprint: source.fingerprint.clone(),
+        };
+        self.export_cancel.store(false, Ordering::Relaxed);
+        let cancel = Arc::clone(&self.export_cancel);
+        let (tx, rx) = mpsc::channel();
+        let context = self.ctx.clone();
+        let output_dir = directory.clone();
+        std::thread::spawn(move || {
+            let result = export_signature_pdfs_with_cancel(
+                &source.path,
+                &output_dir,
+                &export_settings,
+                overwrite,
+                cancel,
+            )
+            .map_err(|error| format!("{error:#}"));
+            let _ = tx.send(result);
+            context.request_repaint();
+        });
+        self.signature_export_rx = Some(rx);
+        self.exporting_signatures = true;
+        self.set_status(format!(
+            "Building {} standalone signature PDFs…",
+            self.plan.signatures
+        ));
+        self.push_log(format!(
+            "Exporting {} signature PDF(s) to {}",
+            self.plan.signatures,
+            directory.display()
+        ));
+    }
+
     pub fn cancel_export(&mut self) {
-        if self.exporting {
+        if self.exporting || self.exporting_signatures {
             self.export_cancel.store(true, Ordering::Relaxed);
-            self.set_status("Cancelling export after the current sheet…");
+            self.set_status(if self.exporting_signatures {
+                "Cancelling export after the current signature…"
+            } else {
+                "Cancelling export after the current sheet…"
+            });
             self.push_log("Export cancellation requested.");
         }
     }
@@ -400,6 +516,7 @@ impl FolioFoldApp {
                 self.selection = None;
                 self.zoom = 1.0;
                 self.pan = egui::Vec2::ZERO;
+                self.last_signature_export = None;
                 self.rebuild_plan();
                 self.set_status(format!(
                     "Loaded {title} · {page_count} pages · {} physical sheets",
@@ -472,6 +589,49 @@ impl FolioFoldApp {
             }
             Some(Err(TryRecvError::Empty)) | None => {}
         }
+
+        let signature_result = self.signature_export_rx.as_ref().map(Receiver::try_recv);
+        match signature_result {
+            Some(Ok(Ok(report))) => {
+                self.signature_export_rx = None;
+                self.exporting_signatures = false;
+                let warnings = report.warnings.clone();
+                self.set_status(format!(
+                    "Exported {} signature PDFs to {}",
+                    report.signatures,
+                    report.directory.display()
+                ));
+                self.push_log(format!(
+                    "Wrote {} signature PDF(s), {} sheet(s), {} bytes in {} ms",
+                    report.signatures, report.sheets, report.bytes, report.duration_ms
+                ));
+                for file in &report.files {
+                    self.push_log(format!("Wrote {}", file.display()));
+                }
+                for warning in warnings {
+                    self.push_log(warning);
+                }
+                self.last_signature_export = Some(report);
+            }
+            Some(Ok(Err(error))) => {
+                self.signature_export_rx = None;
+                self.exporting_signatures = false;
+                if error.contains("Export cancelled") {
+                    self.set_status("Signature export cancelled. Completed files were kept.");
+                    self.push_log("Signature export cancelled.");
+                } else {
+                    self.set_status(format!("Signature export failed: {error}"));
+                    self.push_log(format!("Signature export failed: {error}"));
+                    show_error_dialog("FolioFold — Signature Export Error", &error);
+                }
+            }
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.signature_export_rx = None;
+                self.exporting_signatures = false;
+                self.set_status("The signature export worker stopped unexpectedly.");
+            }
+            Some(Err(TryRecvError::Empty)) | None => {}
+        }
     }
 
     fn handle_os_drop(&mut self, ctx: &egui::Context) {
@@ -536,7 +696,7 @@ impl eframe::App for FolioFoldApp {
         }
 
         crate::ui::drag_overlay(&ctx);
-        if self.loading || self.exporting {
+        if self.loading || self.exporting || self.exporting_signatures {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
     }

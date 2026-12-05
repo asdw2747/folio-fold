@@ -1,9 +1,10 @@
 [package]
 name = "folio-fold"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 rust-version = "1.88"
-license = "Unlicense"
+license = "MIT"
+authors = ["Prisma Chill"]
 description = "Native PDF imposition and signature layout for physical bookbinding."
 readme = "README.md"
 repository = "https://github.com/asdw2747/folio-fold"

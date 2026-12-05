@@ -49,6 +49,7 @@ Built in pure Rust with `eframe` / `egui` and `lopdf`. Source pages are embedded
 ### Output
 
 - One-click vector **Export Imposed PDF**, with a cancellable build and atomic file replacement.
+- Optional **Export Separate Signature PDFs** writes one standalone imposed PDF per signature into a chosen folder, with zero-padded signature names, logical page ranges, overwrite confirmation, and per-signature document metadata.
 - Optional additional `<name>-fronts.pdf` and `<name>-backs.pdf` files for manual single-sided duplex printing.
 - One output PDF page per physical sheet side, ordered front/back, front/back.
 - Full sheet MediaBox, standard Helvetica sequence micro-labels, and no rasterization.
@@ -123,7 +124,7 @@ cargo build --release
 The result is:
 
 ```text
-dist/FolioFold-1.0.0-x86_64.AppImage
+dist/FolioFold-1.1.0-x86_64.AppImage
 ```
 
 The AppImage bundles the executable, desktop entry, application icon, license, third-party notices, and license texts. It requires a Linux system with X11 or Wayland plus OpenGL, and the glibc version of the build host.
@@ -218,4 +219,4 @@ The test suite covers:
 
 ## License
 
-FolioFold is released into the public domain under the [Unlicense](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for Rust crates, embedded font licenses, and full third-party license texts in [`LICENSES/`](LICENSES/).
+FolioFold is released under the [MIT License](LICENSE), copyright © 2026 Prisma Chill. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for Rust crates, embedded font licenses, and full third-party license texts in [`LICENSES/`](LICENSES/).

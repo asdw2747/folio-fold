@@ -847,7 +847,46 @@ fn export_card(app: &mut FolioFoldApp, ui: &mut Ui) {
         if ui.add_enabled(app.can_export(), button).clicked() {
             app.start_export();
         }
-        if app.exporting
+        ui.add_space(4.0);
+        let signature_label = if app.exporting_signatures {
+            "Building signature PDFs…"
+        } else {
+            "Export Separate Signature PDFs"
+        };
+        let signature_button = Button::new(RichText::new(signature_label).size(10.5))
+            .fill(if app.can_export_signatures() {
+                Color32::from_rgb(24, 32, 44)
+            } else {
+                Color32::from_rgb(20, 25, 34)
+            })
+            .stroke(Stroke::new(
+                1.0,
+                if app.can_export_signatures() {
+                    theme::ACCENT_DIM
+                } else {
+                    theme::BORDER
+                },
+            ))
+            .min_size(Vec2::new(ui.available_width(), 29.0));
+        if ui
+            .add_enabled(app.can_export_signatures(), signature_button)
+            .on_hover_text("Write one standalone PDF per signature into a chosen folder.")
+            .clicked()
+        {
+            app.start_signature_export();
+        }
+        if app.plan.signatures <= 1
+            && app.source.is_some()
+            && !app.exporting
+            && !app.exporting_signatures
+        {
+            ui.label(
+                RichText::new("Separate signature export needs at least two signatures.")
+                    .size(8.0)
+                    .color(theme::FAINT),
+            );
+        }
+        if (app.exporting || app.exporting_signatures)
             && ui
                 .add_sized(
                     [ui.available_width(), 27.0],
@@ -858,6 +897,18 @@ fn export_card(app: &mut FolioFoldApp, ui: &mut Ui) {
                 .clicked()
         {
             app.cancel_export();
+        }
+        if let Some(report) = &app.last_signature_export {
+            ui.add_space(5.0);
+            ui.label(
+                RichText::new(format!(
+                    "Exported {} signature PDFs to {}",
+                    report.signatures,
+                    theme::short_name(&report.directory.display().to_string(), 30)
+                ))
+                .size(8.5)
+                .color(theme::SUCCESS),
+            );
         }
         if let Some(report) = &app.last_export {
             ui.add_space(5.0);
