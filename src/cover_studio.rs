@@ -1,0 +1,425 @@
+//! UI-independent Cover & Case Studio state, workers, and source syncing.
+
+use std::mem;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
+
+use eframe::egui;
+
+use crate::cover_art::{load_cover_image, CoverArtwork, DecodedImage};
+use crate::cover_calc::{CoverGeometry, CoverSettings, CoverStyle};
+use crate::cover_export::{
+    export_print_pdf, export_print_png, export_template_pdf, template_page_count, CoverExportKind,
+    CoverExportReport,
+};
+use crate::impose::ImpositionPlan;
+use crate::pdf::{sanitized_base_name, SourceInfo};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArtSlot {
+    Front,
+    Back,
+}
+
+impl ArtSlot {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Front => "Front cover",
+            Self::Back => "Back cover",
+        }
+    }
+
+    pub const fn texture_name(self) -> &'static str {
+        match self {
+            Self::Front => "folio-cover-front",
+            Self::Back => "folio-cover-back",
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct CoverEvents {
+    pub status: Option<String>,
+    pub logs: Vec<String>,
+    pub error: Option<String>,
+}
+
+type ArtLoadResult = (ArtSlot, Result<Arc<DecodedImage>, String>);
+
+pub struct CoverStudio {
+    pub settings: CoverSettings,
+    pub artwork: CoverArtwork,
+    pub front_texture: Option<egui::TextureHandle>,
+    pub back_texture: Option<egui::TextureHandle>,
+    pub zoom: f32,
+    pub pan: egui::Vec2,
+    pub show_callouts: bool,
+    pub last_export: Option<CoverExportReport>,
+    pub exporting: bool,
+    pub loading_art: Option<ArtSlot>,
+    pub source_synced: bool,
+    art_rx: Option<Receiver<ArtLoadResult>>,
+    export_rx: Option<Receiver<Result<CoverExportReport, String>>>,
+    pending_status: Option<String>,
+    pending_logs: Vec<String>,
+    pending_error: Option<String>,
+}
+
+impl Default for CoverStudio {
+    fn default() -> Self {
+        Self {
+            settings: CoverSettings::default(),
+            artwork: CoverArtwork::default(),
+            front_texture: None,
+            back_texture: None,
+            zoom: 1.0,
+            pan: egui::Vec2::ZERO,
+            show_callouts: true,
+            last_export: None,
+            exporting: false,
+            loading_art: None,
+            source_synced: false,
+            art_rx: None,
+            export_rx: None,
+            pending_status: None,
+            pending_logs: Vec::new(),
+            pending_error: None,
+        }
+    }
+}
+
+impl CoverStudio {
+    pub fn geometry(&self) -> Result<CoverGeometry, String> {
+        self.settings.build_geometry()
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.exporting || self.loading_art.is_some()
+    }
+
+    pub fn take_events(&mut self) -> CoverEvents {
+        CoverEvents {
+            status: self.pending_status.take(),
+            logs: mem::take(&mut self.pending_logs),
+            error: self.pending_error.take(),
+        }
+    }
+
+    pub fn sync_from_source(&mut self, source: Option<&SourceInfo>, plan: &ImpositionPlan) {
+        if !self.settings.sync_from_pdf {
+            return;
+        }
+        let Some(source) = source else {
+            self.source_synced = false;
+            return;
+        };
+        if let Some((width_pt, height_pt)) = source.representative_page_size() {
+            self.settings.trim_width_mm = width_pt / crate::layout::PT_PER_MM;
+            self.settings.trim_height_mm = height_pt / crate::layout::PT_PER_MM;
+        }
+        if !plan.sheets.is_empty() {
+            self.settings.sheet_count = u32::try_from(plan.sheets.len()).unwrap_or(u32::MAX);
+        }
+        if plan.signatures > 0 {
+            self.settings.signature_count = plan.signatures;
+        }
+        self.source_synced = true;
+        self.pending_status = Some(format!(
+            "Cover synced: {:.1} x {:.1} mm trim · {} sheets · {} signature{}",
+            self.settings.trim_width_mm,
+            self.settings.trim_height_mm,
+            self.settings.sheet_count,
+            self.settings.signature_count,
+            if self.settings.signature_count == 1 {
+                ""
+            } else {
+                "s"
+            }
+        ));
+    }
+
+    pub fn on_source_cleared(&mut self) {
+        self.source_synced = false;
+    }
+
+    pub fn swap_trim(&mut self) {
+        mem::swap(
+            &mut self.settings.trim_width_mm,
+            &mut self.settings.trim_height_mm,
+        );
+    }
+
+    pub fn set_style(&mut self, style: CoverStyle) {
+        self.settings.style = style;
+    }
+
+    pub fn open_art_dialog(
+        &mut self,
+        slot: ArtSlot,
+        context: &egui::Context,
+        initial_directory: Option<&Path>,
+    ) {
+        if self.loading_art.is_some() {
+            self.pending_status = Some("A cover image is already loading.".to_string());
+            return;
+        }
+        let mut dialog = rfd::FileDialog::new()
+            .add_filter("Cover images", &["png", "jpg", "jpeg", "webp", "jxl"])
+            .add_filter("PNG", &["png"])
+            .add_filter("JPEG", &["jpg", "jpeg"])
+            .add_filter("WebP", &["webp"])
+            .add_filter("JPEG XL", &["jxl"])
+            .set_title(format!("Choose {}", slot.label().to_lowercase()));
+        if let Some(directory) = initial_directory {
+            dialog = dialog.set_directory(directory);
+        }
+        if let Some(path) = dialog.pick_file() {
+            self.start_load_art(slot, path, context);
+        }
+    }
+
+    pub fn start_load_art(&mut self, slot: ArtSlot, path: PathBuf, context: &egui::Context) {
+        let (tx, rx) = mpsc::channel();
+        let context = context.clone();
+        let thread_path = path.clone();
+        std::thread::spawn(move || {
+            let result = load_cover_image(&thread_path).map_err(|error| format!("{error:#}"));
+            let _ = tx.send((slot, result));
+            context.request_repaint();
+        });
+        self.art_rx = Some(rx);
+        self.loading_art = Some(slot);
+        self.pending_status = Some(format!("Reading {}…", path.display()));
+        self.pending_logs.push(format!(
+            "Loading {} {}",
+            slot.label().to_lowercase(),
+            path.display()
+        ));
+    }
+
+    pub fn clear_art(&mut self, slot: ArtSlot) {
+        match slot {
+            ArtSlot::Front => {
+                self.artwork.front = None;
+                self.front_texture = None;
+            }
+            ArtSlot::Back => {
+                self.artwork.back = None;
+                self.back_texture = None;
+            }
+        }
+        self.pending_status = Some(format!("Cleared {}.", slot.label().to_lowercase()));
+    }
+
+    pub fn texture(&self, slot: ArtSlot) -> Option<&egui::TextureHandle> {
+        match slot {
+            ArtSlot::Front => self.front_texture.as_ref(),
+            ArtSlot::Back => self.back_texture.as_ref(),
+        }
+    }
+
+    pub fn image(&self, slot: ArtSlot) -> Option<&Arc<DecodedImage>> {
+        match slot {
+            ArtSlot::Front => self.artwork.front.as_ref(),
+            ArtSlot::Back => self.artwork.back.as_ref(),
+        }
+    }
+
+    pub fn suggested_export_name(
+        &self,
+        source: Option<&SourceInfo>,
+        kind: CoverExportKind,
+    ) -> String {
+        let stem = source
+            .and_then(|source| source.path.file_stem())
+            .map(|stem| sanitized_base_name(&stem.to_string_lossy()))
+            .unwrap_or_else(|| "cover".to_string());
+        let suffix = match kind {
+            CoverExportKind::TemplatePdf => "cover-template",
+            CoverExportKind::PrintPdf => "cover-print",
+            CoverExportKind::Png300 => "cover-300dpi",
+        };
+        format!("{stem}-{suffix}.{}", kind.extension())
+    }
+
+    pub fn start_export(&mut self, kind: CoverExportKind, path: PathBuf, context: &egui::Context) {
+        if self.exporting {
+            self.pending_status = Some("A cover export is already running.".to_string());
+            return;
+        }
+        let geometry = match self.geometry() {
+            Ok(geometry) => geometry,
+            Err(error) => {
+                self.pending_error = Some(error);
+                return;
+            }
+        };
+        let settings = self.settings.clone();
+        let artwork = self.artwork.clone();
+        let (tx, rx) = mpsc::channel();
+        let context = context.clone();
+        let output = path.clone();
+        std::thread::spawn(move || {
+            let result = match kind {
+                CoverExportKind::TemplatePdf => export_template_pdf(&geometry, &settings, &output),
+                CoverExportKind::PrintPdf => export_print_pdf(&geometry, &artwork, &output),
+                CoverExportKind::Png300 => export_print_png(&geometry, &artwork, &output),
+            }
+            .map_err(|error| format!("{error:#}"));
+            let _ = tx.send(result);
+            context.request_repaint();
+        });
+        self.export_rx = Some(rx);
+        self.exporting = true;
+        self.pending_status = Some(format!("Exporting {}…", kind.label()));
+        self.pending_logs
+            .push(format!("Exporting {} to {}", kind.label(), path.display()));
+    }
+
+    pub fn template_pages(&self) -> Option<usize> {
+        let geometry = self.geometry().ok()?;
+        template_page_count(&geometry, &self.settings).ok()
+    }
+
+    pub fn poll(&mut self, context: &egui::Context) {
+        let art_result = self.art_rx.as_ref().map(Receiver::try_recv);
+        match art_result {
+            Some(Ok((slot, Ok(image)))) => {
+                self.art_rx = None;
+                self.loading_art = None;
+                let (width, height, rgba) = image.thumbnail_rgba(2048);
+                let texture = context.load_texture(
+                    slot.texture_name(),
+                    egui::ColorImage::from_rgba_unmultiplied(
+                        [width as usize, height as usize],
+                        &rgba,
+                    ),
+                    egui::TextureOptions::LINEAR,
+                );
+                let display_name = image
+                    .path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| slot.label().to_string());
+                match slot {
+                    ArtSlot::Front => {
+                        self.artwork.front = Some(image);
+                        self.front_texture = Some(texture);
+                    }
+                    ArtSlot::Back => {
+                        self.artwork.back = Some(image);
+                        self.back_texture = Some(texture);
+                    }
+                }
+                self.pending_status = Some(format!("Loaded {} · {display_name}", slot.label()));
+                self.pending_logs
+                    .push(format!("Loaded {} · {display_name}", slot.label()));
+            }
+            Some(Ok((slot, Err(error)))) => {
+                self.art_rx = None;
+                self.loading_art = None;
+                self.pending_status = Some(format!("Could not load {}.", slot.label()));
+                self.pending_logs
+                    .push(format!("{} load failed: {error}", slot.label()));
+                self.pending_error = Some(error);
+            }
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.art_rx = None;
+                self.loading_art = None;
+                self.pending_error =
+                    Some("The cover image loader stopped unexpectedly.".to_string());
+            }
+            Some(Err(TryRecvError::Empty)) | None => {}
+        }
+
+        let export_result = self.export_rx.as_ref().map(Receiver::try_recv);
+        match export_result {
+            Some(Ok(Ok(report))) => {
+                self.export_rx = None;
+                self.exporting = false;
+                self.pending_status = Some(format!(
+                    "Exported {} · {} page(s) · {:.1} KB",
+                    report.path.display(),
+                    report.pages,
+                    report.bytes as f64 / 1024.0
+                ));
+                self.pending_logs.push(format!(
+                    "Wrote {} ({} page(s), {} bytes)",
+                    report.path.display(),
+                    report.pages,
+                    report.bytes
+                ));
+                self.last_export = Some(report);
+            }
+            Some(Ok(Err(error))) => {
+                self.export_rx = None;
+                self.exporting = false;
+                self.pending_status = Some("Cover export failed.".to_string());
+                self.pending_logs
+                    .push(format!("Cover export failed: {error}"));
+                self.pending_error = Some(error);
+            }
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.export_rx = None;
+                self.exporting = false;
+                self.pending_error =
+                    Some("The cover export worker stopped unexpectedly.".to_string());
+            }
+            Some(Err(TryRecvError::Empty)) | None => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::impose::{build_plan, BindingMode, DuplexFlip};
+
+    fn test_source() -> SourceInfo {
+        SourceInfo {
+            path: PathBuf::from("book.pdf"),
+            title: "Book".to_string(),
+            pdf_version: "1.4".to_string(),
+            pages: (1..=16)
+                .map(|number| crate::pdf::SourcePage {
+                    number,
+                    width_pt: 400.0,
+                    height_pt: 600.0,
+                    rotation: 0,
+                    user_unit: 1.0,
+                })
+                .collect(),
+            fingerprint: None,
+        }
+    }
+
+    #[test]
+    fn sync_uses_pdf_trim_sheet_and_signature_counts() {
+        let source = test_source();
+        let plan = build_plan(BindingMode::Booklet, 4, 16, DuplexFlip::ShortEdge);
+        let mut studio = CoverStudio::default();
+        studio.sync_from_source(Some(&source), &plan);
+        assert!(studio.source_synced);
+        assert!((studio.settings.trim_width_mm - 400.0 / crate::layout::PT_PER_MM).abs() < 1e-9);
+        assert!((studio.settings.trim_height_mm - 600.0 / crate::layout::PT_PER_MM).abs() < 1e-9);
+        assert_eq!(studio.settings.sheet_count, 4);
+        assert_eq!(studio.settings.signature_count, 1);
+    }
+
+    #[test]
+    fn manual_mode_is_not_overwritten_by_sync() {
+        let source = test_source();
+        let plan = build_plan(BindingMode::Booklet, 4, 16, DuplexFlip::ShortEdge);
+        let mut studio = CoverStudio::default();
+        studio.settings.sync_from_pdf = false;
+        studio.settings.trim_width_mm = 123.0;
+        studio.settings.trim_height_mm = 456.0;
+        studio.settings.sheet_count = 7;
+        studio.sync_from_source(Some(&source), &plan);
+        assert_eq!(studio.settings.trim_width_mm, 123.0);
+        assert_eq!(studio.settings.trim_height_mm, 456.0);
+        assert_eq!(studio.settings.sheet_count, 7);
+        assert!(!studio.source_synced);
+    }
+}

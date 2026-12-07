@@ -2,15 +2,15 @@
 
 <p align="center"><img src="assets/icon.png" width="112" alt="FolioFold application icon"></p>
 
-**FolioFold** is a native, cross-platform PDF imposition studio for physical bookbinding. Drop in a normal reading-order PDF, choose a fold scheme, tune paper, margins, creep, and printer marks, then export a duplex-ready sheet sequence where every page lands where the binder expects it.
+**FolioFold** is a native, cross-platform PDF imposition and cover-engineering studio for physical bookbinding. Drop in a normal reading-order PDF, choose a fold scheme, tune paper, margins, creep, and printer marks, then export a duplex-ready sheet sequence where every page lands where the binder expects it. Switch to **Cover & Case Studio** to calculate the spine, boards, hinges, turn-ins, and a full wrap from the same PDF, then export a 1:1 cutting template and print-ready cover artwork.
 
-Built in pure Rust with `eframe` / `egui` and `lopdf`. Source pages are embedded as Form XObjects rather than rasterized: text stays text, fonts stay embedded, vector artwork stays vector, and images are copied losslessly. No external PDF tools are used.
+Built in pure Rust with `eframe` / `egui`, `lopdf`, `jxl-oxide`, and `ab_glyph`. Source pages are embedded as Form XObjects rather than rasterized: text stays text, fonts stay embedded, vector artwork stays vector, and images are copied losslessly. No external PDF, image, or font tools are used.
 
 [GitHub repository and releases](https://github.com/asdw2747/folio-fold)
 
 ![FolioFold booklet preview](docs/screenshot.png)
 
-*Booklet mode with front/back physical-sheet preview, fold guides, trim marks, duplex flip indicator, and live signature/sheet counts.*
+*Text Block Imposition mode with front/back physical-sheet preview, fold guides, trim marks, duplex flip indicator, and live signature/sheet counts. The Cover & Case Studio uses the same dark-slate workspace.*
 
 ## Features
 
@@ -20,6 +20,43 @@ Built in pure Rust with `eframe` / `egui` and `lopdf`. Source pages are embedded
 - **Multi-signature signatures** — Smyth-sewn or casebound blocks from `2` to `16` leaves (`4–32` pages), with 14 leaves / 28 pages included as a standard preset and custom even-leaf sizes up to 32 leaves / 64 pages. Each signature is imposed independently, and the final signature is padded with blank flyleaves.
 - **Quarto** — 4 pages per sheet side, 2×2 grid, top row rotated 180° head-to-head, folded twice.
 - **Octavo** — 8 pages per sheet side, 4×2 grid, top row rotated 180° head-to-head, folded three times.
+
+### Cover & Case Studio
+
+- Top-level **Text Block Imposition** / **Cover & Case Studio** switcher. The text-block plan and separate-signature export workflow stay intact.
+- **Automatic PDF sync** of trimmed page width/height, physical sheet count, and signature count, with manual standalone entry when no PDF is loaded or sync is disabled.
+- **Paper stock and sewing swell calculator**:
+  - `20 lb short-grain` preset at `0.10 mm/sheet`.
+  - `24 lb` at `0.12 mm/sheet`, `28 lb` at `0.14 mm/sheet`, and custom caliper.
+  - Configurable sewing swell percentage, default `8%`.
+  - Exact spine width: `sheets × caliper × (1 + swell%)`.
+- **Cardstock Drawn-On Softcover**:
+  - Exact full-wrap width and height.
+  - Optional trim bleed, default `3.0 mm`.
+  - Two spine crease lines exactly one `spine_width` apart.
+  - Back, spine, and front trim panels.
+- **Hardcover Case**:
+  - Board presets `60 pt / 1.5 mm` and `80 pt / 2.0 mm`, plus custom.
+  - Cover overhang/squares default `3.5 mm`.
+  - Hinge gap default `7.0 mm`.
+  - Bookcloth turn-in default `18.0 mm`.
+  - Exact cut list for front board, back board, spine strip, and full cloth wrap.
+  - Formula: `board_width = trim_width + squares - hinge_gap - board_thickness`; `spine_strip_width = spine + 2 × board_thickness`; `cloth_width = 2 × board_width + 2 × hinge_gap + spine_strip_width + 2 × turn_in`.
+  - Optional centred **Gesso Paint Panel** guide overlay.
+- **Interactive blueprint canvas**:
+  - Live scaled flat cover with cut lines, score/crease lines, hinge grooves, turn-in corners, board outlines, and gesso guide.
+  - Millimetre dimension callouts, zoom/pan, and fit reset.
+  - Front/back cover art with live placement preview.
+  - Rotated spine title preview with size, colour, direction, and alignment controls.
+- **Artwork support**:
+  - PNG, JPG/JPEG, WebP, and JPEG XL (`.jxl`) through pure-Rust `jxl-oxide`.
+  - Spine titles rasterized with `ab_glyph` and the bundled `epaint_default_fonts` Ubuntu Light face.
+- **Print exports**:
+  - **1:1 Cutting & Scoring Template PDF** with registration marks, solid cut lines, dashed score/fold lines, border guides, and a cut-dimension footer.
+  - Automatic tiling across US Letter or US Tabloid sheets, with configurable margin and overlap, when the unfolded case is larger than one sheet.
+  - **Print-Ready Cover / Jacket PDF** at the exact flat cover size.
+  - **300 DPI PNG** with a `pHYs` chunk of `11811 px/m`, suitable for direct cardstock or cover-wrap printing.
+  - Atomic output replacement and background cover rendering.
 
 ### Real binder geometry
 
@@ -100,7 +137,7 @@ Each physical sheet carries 16 book pages. A final octavo sheet is padded to 16 
 
 ### Requirements
 
-- Rust 1.88 or newer.
+- Rust 1.95 or newer (required by egui 0.37).
 - Linux: an X11 or Wayland session with OpenGL (XWayland works).
 - Windows: MSVC target; the repository enables static CRT linking so the executable runs without the VC++ Redistributable.
 - No external PDF utilities are required at runtime.
@@ -124,7 +161,7 @@ cargo build --release
 The result is:
 
 ```text
-dist/FolioFold-1.1.0-x86_64.AppImage
+dist/FolioFold-1.2.0-x86_64.AppImage
 ```
 
 The AppImage bundles the executable, desktop entry, application icon, license, third-party notices, and license texts. It requires a Linux system with X11 or Wayland plus OpenGL, and the glibc version of the build host.
@@ -143,7 +180,8 @@ Install the target and `cargo-xwin`, then build:
 ```bash
 rustup target add x86_64-pc-windows-msvc
 cargo install cargo-xwin
-cargo xwin build --release --target x86_64-pc-windows-msvc
+RUSTFLAGS="-C target-feature=+crt-static" \
+  cargo xwin build --release --target x86_64-pc-windows-msvc
 ```
 
 The executable is written to:
@@ -166,6 +204,16 @@ The Windows build embeds the FolioFold application icon and version metadata as 
 8. Navigate the sheet preview and click pages to verify order, rotation, trim size, and creep.
 9. Press **Export Imposed PDF**. Optionally enable separate front/back files.
 
+### Cover & Case Studio workflow
+
+1. Load the interior PDF; the cover studio automatically reads the trimmed page size, sheet count, and signature count. Disable **Sync from PDF** to enter a standalone size.
+2. Choose the paper stock or enter a measured caliper, then set the sewing swell.
+3. Choose **Cardstock Drawn-On Softcover** or **Hardcover Case** and adjust bleed, board, squares, hinge, turn-in, and gesso settings.
+4. Load front/back artwork and set the spine title, direction, alignment, and colour.
+5. Verify the blueprint dimensions against a test print.
+6. Export the **Cutting & Scoring Template PDF** for cutting and scoring guides. If the flat cover does not fit one sheet, FolioFold tiles it at 1:1 across Letter or Tabloid pages with registration marks and overlap.
+7. Export the **Print-Ready Cover PDF** or **300 DPI PNG** for the final cardstock or bookcloth print.
+
 ### Print check
 
 Always print one test sheet before a full run. Hold it up to a light to verify front/back registration, then fold and trim a blank mock-up. Printer duplex settings and paper feed orientation vary by model; the preview tells you what FolioFold has written, not what your printer driver will do with it.
@@ -178,6 +226,7 @@ Generate a vector sample PDF and exercise the engine without the GUI:
 cargo run --example make_sample -- sample.pdf 24
 cargo run --example impose -- sample.pdf imposed.pdf booklet short
 cargo run --example impose -- sample.pdf imposed.pdf octavo long
+cargo run --example cover -- /tmp/folio-cover hardcover
 ```
 
 ## Verification
@@ -187,7 +236,8 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 cargo build --release
-cargo xwin build --release --target x86_64-pc-windows-msvc
+RUSTFLAGS="-C target-feature=+crt-static" \
+  cargo xwin build --release --target x86_64-pc-windows-msvc
 ```
 
 The test suite covers:
@@ -203,6 +253,14 @@ The test suite covers:
 - CropBox offsets, UserUnit scaling, mixed page sizes, and inherited page-tree attributes
 - placement matrices for upright and 180° page content
 - end-to-end synthetic PDF imposition through `lopdf`, verifying valid output structure, exact output page counts, Form XObject preservation, image XObject preservation, page-label coverage, source-change warnings, cancellation, and separate front/back files
+- cover spine math for 20 lb short-grain, 24 lb, 28 lb, and custom calipers, including sewing swell
+- softcover full-wrap dimensions, dual crease placement, and bleed/no-bleed variants
+- hardcover board, spine-strip, hinge, squares, turn-in, and full-cloth dimensions
+- centred gesso panel geometry and invalid board/spine validation
+- 1:1 template PDF tiling across Letter/Tabloid pages, exact sheet MediaBox sizes, and registration/cut-list content
+- print PDF page dimensions and embedded raster dimensions
+- 300 DPI PNG pixel dimensions and `pHYs` = `11811` px/m
+- JPEG XL decoding through `jxl-oxide`, including a committed `.jxl` fixture; PNG/JPEG/WebP share the same `image` decode path
 
 ## Notes and limitations
 
@@ -216,6 +274,11 @@ The test suite covers:
 - `100% exact` can overflow a slot intentionally; FolioFold displays a warning in the layout panel and export report. Choose **Fit to slot** for a guaranteed fit.
 - If the source PDF changes after loading, FolioFold warns in the export report. Reload it to refresh the preview.
 - Export output is written through a temporary file and atomically replaced on success. Cancelling stops between sheet sides and does not leave a partially written file.
+- Cover artwork is decoded to RGB for printing. Embedded ICC profiles and JPEG XL colour management are not applied; check critical colour proofs against the target printer.
+- The Gesso Paint Panel is a placement guide only. It appears on the blueprint and cutting template, never in the print-ready artwork.
+- Cover print PDFs use an RGB colour space. Convert to CMYK in the printer or RIP if required.
+- The cutting template uses a configurable overlap (default `10 mm`) and registration marks; align tiles before taping or cutting.
+- Spine titles use the bundled Ubuntu Light face. Characters outside that font's coverage may not render.
 
 ## License
 

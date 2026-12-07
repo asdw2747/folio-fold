@@ -1,13 +1,97 @@
+pub mod cover;
 pub mod panels;
 pub mod preview;
 
-pub use panels::{left_panel, right_panel};
-pub use preview::preview_panel;
-
 use egui::{Align, Color32, FontId, Frame, Layout, Margin, RichText, Stroke, StrokeKind, Vec2};
 
-use crate::app::FolioFoldApp;
+use crate::app::{FolioFoldApp, WorkspaceMode};
+use crate::cover_export::CoverExportKind;
 use crate::theme;
+
+pub fn workspace_bar(app: &mut FolioFoldApp, ui: &mut egui::Ui) {
+    ui.horizontal(|ui| {
+        ui.add_space(6.0);
+        for workspace in WorkspaceMode::ALL {
+            let selected = app.workspace == workspace;
+            let label = if workspace == WorkspaceMode::CoverCaseStudio {
+                "COVER & CASE STUDIO"
+            } else {
+                "TEXT BLOCK IMPOSITION"
+            };
+            let button =
+                egui::Button::new(RichText::new(label).strong().size(10.0).color(if selected {
+                    theme::TEXT
+                } else {
+                    theme::MUTED
+                }))
+                .fill(if selected {
+                    theme::ACCENT_DIM
+                } else {
+                    Color32::from_rgb(24, 32, 44)
+                })
+                .stroke(Stroke::new(
+                    1.0,
+                    if selected {
+                        theme::ACCENT
+                    } else {
+                        theme::BORDER
+                    },
+                ))
+                .corner_radius(7)
+                .min_size(Vec2::new(184.0, 28.0));
+            if ui.add(button).clicked() {
+                app.set_workspace(workspace);
+            }
+        }
+        ui.add_space(10.0);
+        ui.label(
+            RichText::new(match app.workspace {
+                WorkspaceMode::TextBlockImposition => {
+                    "Signature imposition · duplex sheets · separate-signature PDFs"
+                }
+                WorkspaceMode::CoverCaseStudio => {
+                    "Spine + board geometry · artwork · 1:1 template and print exports"
+                }
+            })
+            .size(8.5)
+            .color(theme::FAINT),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add_space(6.0);
+            badge(
+                ui,
+                if app.workspace == WorkspaceMode::CoverCaseStudio {
+                    "1:1 MM GUIDE"
+                } else {
+                    "DUPLEX SHEETS"
+                },
+                Color32::from_rgb(24, 34, 44),
+                theme::ACCENT,
+            );
+        });
+    });
+}
+
+pub fn left_panel(app: &mut FolioFoldApp, ui: &mut egui::Ui) {
+    match app.workspace {
+        WorkspaceMode::TextBlockImposition => panels::left_panel(app, ui),
+        WorkspaceMode::CoverCaseStudio => cover::left_panel(app, ui),
+    }
+}
+
+pub fn right_panel(app: &mut FolioFoldApp, ui: &mut egui::Ui) {
+    match app.workspace {
+        WorkspaceMode::TextBlockImposition => panels::right_panel(app, ui),
+        WorkspaceMode::CoverCaseStudio => cover::right_panel(app, ui),
+    }
+}
+
+pub fn preview_panel(app: &mut FolioFoldApp, ui: &mut egui::Ui) {
+    match app.workspace {
+        WorkspaceMode::TextBlockImposition => preview::preview_panel(app, ui),
+        WorkspaceMode::CoverCaseStudio => cover::canvas(app, ui),
+    }
+}
 
 pub fn header(app: &mut FolioFoldApp, ui: &mut egui::Ui) {
     ui.add_space(2.0);
@@ -40,48 +124,98 @@ pub fn header(app: &mut FolioFoldApp, ui: &mut egui::Ui) {
                 );
             });
             ui.label(
-                RichText::new("PDF imposition and signature layout for physical bookbinding")
-                    .size(9.5)
-                    .color(theme::FAINT),
+                RichText::new(
+                    "PDF imposition, signature layout, and cover engineering for bookbinders",
+                )
+                .size(9.5)
+                .color(theme::FAINT),
             );
         });
 
         ui.add_space(8.0);
-        let pages = app
-            .source
-            .as_ref()
-            .map(|source| source.page_count())
-            .unwrap_or(0);
-        header_stat(ui, "PAGES", &pages.to_string());
-        header_stat(ui, "SHEETS", &app.plan.sheets.len().to_string());
-        header_stat(ui, "BLANKS", &app.plan.blank_pages.to_string());
+        match app.workspace {
+            WorkspaceMode::TextBlockImposition => {
+                let pages = app
+                    .source
+                    .as_ref()
+                    .map(|source| source.page_count())
+                    .unwrap_or(0);
+                header_stat(ui, "PAGES", &pages.to_string());
+                header_stat(ui, "SHEETS", &app.plan.sheets.len().to_string());
+                header_stat(ui, "BLANKS", &app.plan.blank_pages.to_string());
+            }
+            WorkspaceMode::CoverCaseStudio => {
+                header_stat(
+                    ui,
+                    "TRIM",
+                    &format!(
+                        "{:.0} x {:.0}",
+                        app.cover.settings.trim_width_mm, app.cover.settings.trim_height_mm
+                    ),
+                );
+                header_stat(
+                    ui,
+                    "SPINE",
+                    &format!("{:.1} mm", app.cover.settings.spine_width_mm()),
+                );
+                header_stat(ui, "SHEETS", &app.cover.settings.sheet_count.to_string());
+            }
+        }
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let export_text = if app.exporting {
+            let cover_mode = app.workspace == WorkspaceMode::CoverCaseStudio;
+            let cover_ready = cover_mode
+                && app.cover.geometry().is_ok()
+                && !app.cover.exporting
+                && app.cover.loading_art.is_none();
+            let enabled = if cover_mode {
+                cover_ready
+            } else {
+                app.can_export()
+            };
+            let export_text = if cover_mode {
+                if app.cover.exporting {
+                    "Exporting…"
+                } else {
+                    "Export Cover PDF"
+                }
+            } else if app.exporting {
                 "Exporting…"
             } else {
                 "Export Imposed PDF"
             };
             let export_button = egui::Button::new(RichText::new(export_text).strong().size(12.0))
-                .fill(if app.can_export() {
+                .fill(if enabled {
                     theme::ACCENT_DIM
                 } else {
                     Color32::from_rgb(28, 38, 48)
                 })
                 .min_size(Vec2::new(156.0, 32.0));
             if ui
-                .add_enabled(app.can_export(), export_button)
-                .on_hover_text("Write the imposed sheet sequence as a print-ready PDF.")
+                .add_enabled(enabled, export_button)
+                .on_hover_text(if cover_mode {
+                    "Write the full-size print-ready cover PDF."
+                } else {
+                    "Write the imposed sheet sequence as a print-ready PDF."
+                })
                 .clicked()
             {
-                app.start_export();
+                if cover_mode {
+                    crate::ui::cover::export_dialog(app, CoverExportKind::PrintPdf);
+                } else {
+                    app.start_export();
+                }
             }
 
             let open = egui::Button::new(RichText::new("Open PDF").size(12.0))
                 .min_size(Vec2::new(94.0, 32.0));
             if ui
                 .add_enabled(!app.loading, open)
-                .on_hover_text("Choose a PDF to impose.")
+                .on_hover_text(if cover_mode {
+                    "Choose a PDF to sync trim, sheet count, and signatures."
+                } else {
+                    "Choose a PDF to impose."
+                })
                 .clicked()
             {
                 app.open_pdf_dialog();
@@ -128,7 +262,7 @@ fn header_stat(ui: &mut egui::Ui, label: &str, value: &str) {
 pub fn status_bar(app: &mut FolioFoldApp, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         ui.add_space(3.0);
-        if app.loading || app.exporting || app.exporting_signatures {
+        if app.loading || app.exporting || app.exporting_signatures || app.cover.is_busy() {
             ui.add(egui::Spinner::new().size(12.0).color(theme::ACCENT));
         } else {
             ui.painter().circle_filled(
@@ -140,41 +274,70 @@ pub fn status_bar(app: &mut FolioFoldApp, ui: &mut egui::Ui) {
         }
         ui.label(RichText::new(&app.status).size(9.5).color(theme::MUTED));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let (width, height) = app.settings.layout_settings().sheet_size_mm();
-            let unit = app.settings.unit;
-            ui.label(
-                RichText::new(format!(
-                    "{} · {} × {} {} · {:?}",
-                    app.settings.mode.short_label(),
-                    unit.format_value(width),
-                    unit.format_value(height),
-                    unit.label(),
-                    app.settings.duplex.label()
-                ))
-                .size(8.5)
-                .color(theme::FAINT),
-            );
-            ui.separator();
-            ui.label(
-                RichText::new(format!("{} source pages", app.plan.source_pages))
+            if app.workspace == WorkspaceMode::CoverCaseStudio {
+                ui.label(
+                    RichText::new(format!(
+                        "{} · trim {:.1} x {:.1} mm · spine {:.2} mm · {} sheets",
+                        app.cover.settings.style.short_label(),
+                        app.cover.settings.trim_width_mm,
+                        app.cover.settings.trim_height_mm,
+                        app.cover.settings.spine_width_mm(),
+                        app.cover.settings.sheet_count
+                    ))
                     .size(8.5)
                     .color(theme::FAINT),
-            );
+                );
+                if app.cover.source_synced {
+                    ui.separator();
+                    ui.label(
+                        RichText::new("SYNCED FROM PDF")
+                            .size(8.0)
+                            .color(theme::ACCENT),
+                    );
+                }
+            } else {
+                let (width, height) = app.settings.layout_settings().sheet_size_mm();
+                let unit = app.settings.unit;
+                ui.label(
+                    RichText::new(format!(
+                        "{} · {} × {} {} · {:?}",
+                        app.settings.mode.short_label(),
+                        unit.format_value(width),
+                        unit.format_value(height),
+                        unit.label(),
+                        app.settings.duplex.label()
+                    ))
+                    .size(8.5)
+                    .color(theme::FAINT),
+                );
+                ui.separator();
+                ui.label(
+                    RichText::new(format!("{} source pages", app.plan.source_pages))
+                        .size(8.5)
+                        .color(theme::FAINT),
+                );
+            }
         });
     });
 }
 
 fn status_color(app: &FolioFoldApp) -> Color32 {
-    if app.status.starts_with("Could not") || app.status.starts_with("Export failed") {
+    if app.status.starts_with("Could not")
+        || app.status.starts_with("Export failed")
+        || app.status.starts_with("Cover export failed")
+    {
         theme::ERROR
-    } else if app.status.starts_with("Loaded") || app.status.starts_with("Exported") {
+    } else if app.status.starts_with("Loaded")
+        || app.status.starts_with("Exported")
+        || app.status.starts_with("Cover synced")
+    {
         theme::SUCCESS
     } else {
         theme::ACCENT
     }
 }
 
-pub fn drag_overlay(ctx: &egui::Context) {
+pub fn drag_overlay(ctx: &egui::Context, workspace: WorkspaceMode) {
     let count = ctx.input(|input| input.raw.hovered_files.len());
     if count == 0 {
         return;
@@ -200,7 +363,11 @@ pub fn drag_overlay(ctx: &egui::Context) {
     painter.text(
         center,
         egui::Align2::CENTER_CENTER,
-        "DROP PDF TO IMPOSE",
+        if workspace == WorkspaceMode::CoverCaseStudio {
+            "DROP PDF TO SYNC COVER"
+        } else {
+            "DROP PDF TO IMPOSE"
+        },
         FontId::proportional(20.0),
         theme::TEXT,
     );

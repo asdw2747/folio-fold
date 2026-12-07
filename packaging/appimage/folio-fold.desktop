@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
 Name=FolioFold
-GenericName=PDF imposition
-Comment=PDF imposition and signature layout for physical bookbinding
+GenericName=Bookbinding studio
+Comment=PDF imposition, signature layout, and cover/case studio for physical bookbinding
 Exec=folio-fold %f
 Icon=folio-fold
 Terminal=false

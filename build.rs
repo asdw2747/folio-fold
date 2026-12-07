@@ -10,7 +10,7 @@ fn main() {
     resource.set_icon("assets/icon.ico");
     resource.set(
         "FileDescription",
-        "FolioFold - PDF imposition for bookbinders",
+        "FolioFold - PDF imposition and cover studio for bookbinders",
     );
     resource.set("ProductName", "FolioFold");
     resource.set("OriginalFilename", "folio-fold.exe");

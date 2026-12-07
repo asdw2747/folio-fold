@@ -1,11 +1,11 @@
 [package]
 name = "folio-fold"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.95"
 license = "MIT"
 authors = ["Prisma Chill"]
-description = "Native PDF imposition and signature layout for physical bookbinding."
+description = "Native PDF imposition, signature layout, and cover/case studio for physical bookbinding."
 readme = "README.md"
 repository = "https://github.com/asdw2747/folio-fold"
 homepage = "https://github.com/asdw2747/folio-fold"
@@ -21,11 +21,15 @@ name = "folio-fold"
 path = "src/main.rs"
 
 [dependencies]
+ab_glyph = "0.2"
 anyhow = "1"
 eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
 egui = "0.37"
-image = { version = "0.25", default-features = false, features = ["png"] }
+epaint_default_fonts = "0.37"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+jxl-oxide = { version = "0.12", default-features = false, features = ["image"] }
 lopdf = { version = "0.47", default-features = false }
+png = "0.18"
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 tempfile = "3"
 

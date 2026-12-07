@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use eframe::egui;
 
+use crate::cover_studio::CoverStudio;
 use crate::impose::{build_plan, BindingMode, DuplexFlip, ImpositionPlan, Side};
 use crate::layout::{LayoutSettings, Orientation, PaperPreset, ScaleMode, Unit};
 use crate::pdf::{
@@ -14,6 +15,31 @@ use crate::pdf::{
     signature_file_specs, ExportReport, SignatureExportReport, SourceInfo,
 };
 use crate::theme;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WorkspaceMode {
+    #[default]
+    TextBlockImposition,
+    CoverCaseStudio,
+}
+
+impl WorkspaceMode {
+    pub const ALL: [Self; 2] = [Self::TextBlockImposition, Self::CoverCaseStudio];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::TextBlockImposition => "Text Block Imposition",
+            Self::CoverCaseStudio => "Cover & Case Studio",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::TextBlockImposition => "Text block",
+            Self::CoverCaseStudio => "Cover & case",
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
@@ -105,12 +131,14 @@ pub struct PreviewSelection {
 }
 
 pub struct FolioFoldApp {
-    ctx: egui::Context,
+    pub(crate) ctx: egui::Context,
     pub icon_texture: egui::TextureHandle,
+    pub workspace: WorkspaceMode,
     pub source: Option<SourceInfo>,
     pub source_sizes: Vec<(f64, f64)>,
     pub settings: Settings,
     pub plan: ImpositionPlan,
+    pub cover: CoverStudio,
     pub selected_sheet: usize,
     pub side_view: SideView,
     pub selection: Option<PreviewSelection>,
@@ -145,10 +173,12 @@ impl FolioFoldApp {
         let mut app = Self {
             ctx: cc.egui_ctx.clone(),
             icon_texture,
+            workspace: WorkspaceMode::TextBlockImposition,
             source: None,
             source_sizes: Vec::new(),
             plan: build_plan(settings.mode, settings.signature_pages, 0, settings.duplex),
             settings,
+            cover: CoverStudio::default(),
             selected_sheet: 0,
             side_view: SideView::Both,
             selection: None,
@@ -183,6 +213,33 @@ impl FolioFoldApp {
             && !self.exporting
             && !self.exporting_signatures
             && !self.loading
+    }
+
+    pub fn set_workspace(&mut self, workspace: WorkspaceMode) {
+        if self.workspace == workspace {
+            return;
+        }
+        self.workspace = workspace;
+        if workspace == WorkspaceMode::CoverCaseStudio {
+            self.cover
+                .sync_from_source(self.source.as_ref(), &self.plan);
+            self.set_status(format!(
+                "Cover & Case Studio · {} · spine {:.2} mm",
+                self.cover.settings.style.label(),
+                self.cover.settings.spine_width_mm()
+            ));
+        } else {
+            self.set_status(format!(
+                "{} · {} pages per folded section",
+                self.settings.mode.label(),
+                self.plan.signature_pages
+            ));
+        }
+    }
+
+    pub fn sync_cover_from_source(&mut self) {
+        self.cover
+            .sync_from_source(self.source.as_ref(), &self.plan);
     }
 
     pub fn current_sheet(&self) -> Option<&crate::impose::PhysicalSheet> {
@@ -249,6 +306,10 @@ impl FolioFoldApp {
         if self.zoom <= 0.0 {
             self.zoom = 1.0;
         }
+        if self.workspace == WorkspaceMode::CoverCaseStudio {
+            self.cover
+                .sync_from_source(self.source.as_ref(), &self.plan);
+        }
     }
 
     pub fn open_pdf_dialog(&mut self) {
@@ -310,6 +371,7 @@ impl FolioFoldApp {
         self.pan = egui::Vec2::ZERO;
         self.last_export = None;
         self.last_signature_export = None;
+        self.cover.on_source_cleared();
         self.rebuild_plan();
         self.set_status("Source cleared. Drop a PDF to begin again.");
     }
@@ -502,6 +564,18 @@ impl FolioFoldApp {
     }
 
     fn poll_workers(&mut self) {
+        self.cover.poll(&self.ctx);
+        let cover_events = self.cover.take_events();
+        if let Some(status) = cover_events.status {
+            self.set_status(status);
+        }
+        for log in cover_events.logs {
+            self.push_log(log);
+        }
+        if let Some(error) = cover_events.error {
+            show_error_dialog("FolioFold — Cover Studio", &error);
+        }
+
         let load_result = self.load_rx.as_ref().map(Receiver::try_recv);
         match load_result {
             Some(Ok(Ok(source))) => {
@@ -664,10 +738,13 @@ impl eframe::App for FolioFoldApp {
         self.poll_workers();
         self.handle_os_drop(&ctx);
 
-        let before = self.settings.clone();
         egui::Panel::top("folio-fold-header")
             .exact_size(64.0)
             .show(ui, |ui| crate::ui::header(self, ui));
+        egui::Panel::top("folio-fold-workspace")
+            .exact_size(44.0)
+            .show(ui, |ui| crate::ui::workspace_bar(self, ui));
+        let before = self.settings.clone();
         egui::Panel::bottom("folio-fold-status")
             .exact_size(30.0)
             .show(ui, |ui| crate::ui::status_bar(self, ui));
@@ -695,8 +772,8 @@ impl eframe::App for FolioFoldApp {
             ctx.request_repaint();
         }
 
-        crate::ui::drag_overlay(&ctx);
-        if self.loading || self.exporting || self.exporting_signatures {
+        crate::ui::drag_overlay(&ctx, self.workspace);
+        if self.loading || self.exporting || self.exporting_signatures || self.cover.is_busy() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
     }

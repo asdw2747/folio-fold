@@ -1,0 +1,1065 @@
+//! Print-ready cover exports: tiled cutting templates, full-size raster PDFs,
+//! and 300 DPI PNGs with a physical-resolution `pHYs` chunk.
+
+use std::fmt::Write as _;
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use anyhow::{bail, Context, Result};
+use lopdf::{dictionary, Dictionary, Document, Object, Stream};
+
+use crate::cover_art::{render_cover_raster, CoverArtwork, RasterImage};
+use crate::cover_calc::{
+    mm_to_pt, CoverGeometry, CoverSettings, CoverStyle, LineMm, RectMm, DPI_300,
+    PX_PER_METER_300_DPI,
+};
+use crate::layout::PT_PER_MM;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoverExportKind {
+    TemplatePdf,
+    PrintPdf,
+    Png300,
+}
+
+impl CoverExportKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::TemplatePdf => "Cutting & Scoring Template PDF",
+            Self::PrintPdf => "Print-Ready Cover PDF",
+            Self::Png300 => "300 DPI Cover PNG",
+        }
+    }
+
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::TemplatePdf | Self::PrintPdf => "pdf",
+            Self::Png300 => "png",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CoverExportReport {
+    pub path: PathBuf,
+    pub kind: CoverExportKind,
+    pub pages: usize,
+    pub width_mm: f64,
+    pub height_mm: f64,
+    pub pixel_size: Option<(u32, u32)>,
+    pub bytes: u64,
+    pub duration_ms: u128,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TemplateTile {
+    pub index: usize,
+    pub column: usize,
+    pub row: usize,
+    pub columns: usize,
+    pub rows: usize,
+    pub offset_x_mm: f64,
+    pub offset_y_mm: f64,
+    pub content_width_mm: f64,
+    pub content_height_mm: f64,
+}
+
+pub fn tile_layout(
+    full_width_mm: f64,
+    full_height_mm: f64,
+    sheet_width_mm: f64,
+    sheet_height_mm: f64,
+    margin_mm: f64,
+    overlap_mm: f64,
+) -> Result<Vec<TemplateTile>> {
+    if !full_width_mm.is_finite()
+        || !full_height_mm.is_finite()
+        || full_width_mm <= 0.0
+        || full_height_mm <= 0.0
+    {
+        bail!("The cover size must be positive.");
+    }
+    if !sheet_width_mm.is_finite()
+        || !sheet_height_mm.is_finite()
+        || sheet_width_mm <= 0.0
+        || sheet_height_mm <= 0.0
+    {
+        bail!("The template sheet size must be positive.");
+    }
+    let printable_width = sheet_width_mm - margin_mm * 2.0;
+    let printable_height = sheet_height_mm - margin_mm * 2.0;
+    if printable_width <= 10.0 || printable_height <= 10.0 {
+        bail!("The template margin leaves no printable area.");
+    }
+    if overlap_mm < 0.0 || overlap_mm >= printable_width || overlap_mm >= printable_height {
+        bail!("The template overlap must be non-negative and smaller than the printable area.");
+    }
+    let columns = tile_count(full_width_mm, printable_width, overlap_mm);
+    let rows = tile_count(full_height_mm, printable_height, overlap_mm);
+    let mut tiles = Vec::with_capacity(columns * rows);
+    for row in 0..rows {
+        for column in 0..columns {
+            let offset_x = column as f64 * (printable_width - overlap_mm);
+            let offset_y = row as f64 * (printable_height - overlap_mm);
+            tiles.push(TemplateTile {
+                index: tiles.len() + 1,
+                column: column + 1,
+                row: row + 1,
+                columns,
+                rows,
+                offset_x_mm: offset_x,
+                offset_y_mm: offset_y,
+                content_width_mm: printable_width,
+                content_height_mm: printable_height,
+            });
+        }
+    }
+    Ok(tiles)
+}
+
+fn tile_count(total: f64, printable: f64, overlap: f64) -> usize {
+    if total <= printable + 0.01 {
+        1
+    } else {
+        ((total - printable) / (printable - overlap)).ceil() as usize + 1
+    }
+}
+
+pub fn template_page_count(geometry: &CoverGeometry, settings: &CoverSettings) -> Result<usize> {
+    let (sheet_width, sheet_height) = settings.template_sheet.size_mm();
+    tile_layout(
+        geometry.full_width_mm,
+        geometry.full_height_mm,
+        sheet_width,
+        sheet_height,
+        settings.template_margin_mm,
+        settings.template_overlap_mm,
+    )
+    .map(|tiles| tiles.len())
+}
+
+pub fn export_template_pdf(
+    geometry: &CoverGeometry,
+    settings: &CoverSettings,
+    path: &Path,
+) -> Result<CoverExportReport> {
+    let started = Instant::now();
+    let (sheet_width_mm, sheet_height_mm) = settings.template_sheet.size_mm();
+    let tiles = tile_layout(
+        geometry.full_width_mm,
+        geometry.full_height_mm,
+        sheet_width_mm,
+        sheet_height_mm,
+        settings.template_margin_mm,
+        settings.template_overlap_mm,
+    )?;
+    let mut document = Document::with_version("1.4");
+    let font_id = document.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+        "Encoding" => "WinAnsiEncoding",
+    });
+    let pages_id = document.new_object_id();
+    let mut kids = Vec::with_capacity(tiles.len());
+
+    for tile in &tiles {
+        let content = template_page_content(
+            geometry,
+            settings,
+            tile,
+            tiles.len(),
+            sheet_width_mm,
+            sheet_height_mm,
+        );
+        let mut stream = Stream::new(Dictionary::new(), content.into_bytes());
+        stream.compress()?;
+        let content_id = document.add_object(Object::Stream(stream));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => Object::Reference(pages_id),
+            "MediaBox" => object_array(&[
+                0.0,
+                0.0,
+                mm_to_pt(sheet_width_mm),
+                mm_to_pt(sheet_height_mm),
+            ]),
+            "Resources" => dictionary! {
+                "Font" => dictionary! {
+                    "F1" => Object::Reference(font_id),
+                },
+            },
+            "Contents" => Object::Reference(content_id),
+        });
+        kids.push(Object::Reference(page_id));
+    }
+
+    finish_document(
+        &mut document,
+        pages_id,
+        kids,
+        &format!(
+            "{} - FolioFold cover cutting and scoring template",
+            geometry.style.short_label()
+        ),
+    );
+    let bytes = save_document(document, path)?;
+    Ok(CoverExportReport {
+        path: path.to_path_buf(),
+        kind: CoverExportKind::TemplatePdf,
+        pages: tiles.len(),
+        width_mm: geometry.full_width_mm,
+        height_mm: geometry.full_height_mm,
+        pixel_size: None,
+        bytes,
+        duration_ms: started.elapsed().as_millis(),
+    })
+}
+
+pub fn export_print_pdf(
+    geometry: &CoverGeometry,
+    artwork: &CoverArtwork,
+    path: &Path,
+) -> Result<CoverExportReport> {
+    let started = Instant::now();
+    let raster = render_cover_raster(geometry, artwork, DPI_300)?;
+    let bytes = save_document(build_print_document(geometry, &raster)?, path)?;
+    Ok(CoverExportReport {
+        path: path.to_path_buf(),
+        kind: CoverExportKind::PrintPdf,
+        pages: 1,
+        width_mm: geometry.full_width_mm,
+        height_mm: geometry.full_height_mm,
+        pixel_size: Some((raster.width, raster.height)),
+        bytes,
+        duration_ms: started.elapsed().as_millis(),
+    })
+}
+
+pub fn export_print_png(
+    geometry: &CoverGeometry,
+    artwork: &CoverArtwork,
+    path: &Path,
+) -> Result<CoverExportReport> {
+    let started = Instant::now();
+    let raster = render_cover_raster(geometry, artwork, DPI_300)?;
+    let bytes = encode_png_300_dpi(&raster)?;
+    let written = save_bytes_atomic(path, &bytes)?;
+    Ok(CoverExportReport {
+        path: path.to_path_buf(),
+        kind: CoverExportKind::Png300,
+        pages: 1,
+        width_mm: geometry.full_width_mm,
+        height_mm: geometry.full_height_mm,
+        pixel_size: Some((raster.width, raster.height)),
+        bytes: written,
+        duration_ms: started.elapsed().as_millis(),
+    })
+}
+
+fn build_print_document(geometry: &CoverGeometry, raster: &RasterImage) -> Result<Document> {
+    let mut document = Document::with_version("1.4");
+    let width_pt = mm_to_pt(geometry.full_width_mm);
+    let height_pt = mm_to_pt(geometry.full_height_mm);
+    if width_pt > 14_400.0 || height_pt > 14_400.0 {
+        bail!(
+            "The cover is {:.1} x {:.1} mm, which exceeds the 200 inch PDF page limit. \
+             Use the tiled cutting template instead.",
+            geometry.full_width_mm,
+            geometry.full_height_mm
+        );
+    }
+    let mut image_stream = Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => i64::from(raster.width),
+            "Height" => i64::from(raster.height),
+            "ColorSpace" => "DeviceRGB",
+            "BitsPerComponent" => 8,
+        },
+        raster.rgb.clone(),
+    );
+    image_stream.compress()?;
+    let image_id = document.add_object(Object::Stream(image_stream));
+    let content = format!(
+        "q\n{} 0 0 {} 0 0 cm\n/Im0 Do\nQ\n",
+        number(width_pt),
+        number(height_pt)
+    );
+    let mut content_stream = Stream::new(Dictionary::new(), content.into_bytes());
+    content_stream.compress()?;
+    let content_id = document.add_object(Object::Stream(content_stream));
+    let pages_id = document.new_object_id();
+    let page_id = document.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => Object::Reference(pages_id),
+        "MediaBox" => object_array(&[0.0, 0.0, width_pt, height_pt]),
+        "Resources" => dictionary! {
+            "ProcSet" => Object::Array(vec![
+                Object::Name(b"PDF".to_vec()),
+                Object::Name(b"ImageC".to_vec()),
+            ]),
+            "XObject" => dictionary! {
+                "Im0" => Object::Reference(image_id),
+            },
+        },
+        "Contents" => Object::Reference(content_id),
+    });
+    finish_document(
+        &mut document,
+        pages_id,
+        vec![Object::Reference(page_id)],
+        "FolioFold print-ready cover",
+    );
+    Ok(document)
+}
+
+fn finish_document(
+    document: &mut Document,
+    pages_id: lopdf::ObjectId,
+    kids: Vec<Object>,
+    title: &str,
+) {
+    let page_count = kids.len();
+    document.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => Object::Array(kids),
+            "Count" => i64::try_from(page_count).unwrap_or(0),
+        }),
+    );
+    let catalog_id = document.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => Object::Reference(pages_id),
+    });
+    document.trailer.set("Root", Object::Reference(catalog_id));
+    let info_id = document.add_object(dictionary! {
+        "Title" => pdf_text_string(title),
+        "Creator" => Object::string_literal("FolioFold Cover & Case Studio"),
+        "Producer" => Object::string_literal(format!("FolioFold {}", env!("CARGO_PKG_VERSION"))),
+    });
+    document.trailer.set("Info", Object::Reference(info_id));
+}
+
+fn template_page_content(
+    geometry: &CoverGeometry,
+    settings: &CoverSettings,
+    tile: &TemplateTile,
+    tile_total: usize,
+    sheet_width_mm: f64,
+    sheet_height_mm: f64,
+) -> String {
+    let margin = settings.template_margin_mm;
+    let page_width_pt = mm_to_pt(sheet_width_mm);
+    let page_height_pt = mm_to_pt(sheet_height_mm);
+    let margin_pt = mm_to_pt(margin);
+    let translate_x = mm_to_pt(margin - tile.offset_x_mm);
+    let translate_y =
+        mm_to_pt(sheet_height_mm - margin - geometry.full_height_mm + tile.offset_y_mm);
+    let mut content = String::new();
+    let _ = writeln!(
+        content,
+        "q\n{} {} {} {} re W n\n1 0 0 1 {} {} cm",
+        number(margin_pt),
+        number(margin_pt),
+        number(page_width_pt - margin_pt * 2.0),
+        number(page_height_pt - margin_pt * 2.0),
+        number(translate_x),
+        number(translate_y)
+    );
+    draw_template_geometry(&mut content, geometry, settings);
+    content.push_str("Q\n");
+
+    let header = format!(
+        "FOLIOFOLD {}  /  COVER & CASE CUTTING + SCORING TEMPLATE  /  {}  /  1:1 MM",
+        env!("CARGO_PKG_VERSION"),
+        geometry.style.short_label().to_uppercase()
+    );
+    pdf_text(
+        &mut content,
+        margin_pt,
+        page_height_pt - 7.0 * PT_PER_MM,
+        7.0,
+        &header,
+    );
+    let tile_header = format!(
+        "TILE {:02}/{:02}  /  COLUMN {} OF {}  /  ROW {} OF {}  /  OVERLAP {:.1} MM",
+        tile.index,
+        tile_total,
+        tile.column,
+        tile.columns,
+        tile.row,
+        tile.rows,
+        settings.template_overlap_mm
+    );
+    pdf_text(
+        &mut content,
+        margin_pt,
+        page_height_pt - 11.0 * PT_PER_MM,
+        6.0,
+        &tile_header,
+    );
+
+    let footer_y = 10.0 * PT_PER_MM;
+    let footer = format!(
+        "CUT SOLID  /  SCORE + FOLD DASHED  /  GUIDE DOTTED  /  SHEET {}/{}  /  {:.1} x {:.1} MM",
+        tile.index, tile_total, geometry.full_width_mm, geometry.full_height_mm
+    );
+    pdf_text(&mut content, margin_pt, footer_y, 6.0, &footer);
+    let pieces = cut_list_line(geometry);
+    pdf_text(
+        &mut content,
+        margin_pt,
+        footer_y - 3.5 * PT_PER_MM,
+        5.8,
+        &pieces,
+    );
+
+    draw_registration_marks(&mut content, page_width_pt, page_height_pt, margin_pt);
+    content
+}
+
+fn draw_template_geometry(
+    content: &mut String,
+    geometry: &CoverGeometry,
+    settings: &CoverSettings,
+) {
+    let full_height = geometry.full_height_mm;
+    let cut = rect_to_pdf(geometry.full_rect(), full_height);
+    set_stroke(content, 0.0, 0.6);
+    stroke_pdf_rect(content, cut);
+    draw_crop_ticks(content, cut, 4.0 * PT_PER_MM);
+
+    match geometry.style {
+        CoverStyle::Softcover => {
+            if settings.softcover_bleed {
+                let trim = RectMm::new(
+                    geometry.bleed_mm,
+                    geometry.bleed_mm,
+                    geometry.trim_width_mm * 2.0 + geometry.spine_width_mm,
+                    geometry.trim_height_mm,
+                );
+                set_dash(content, &[2.0, 2.0]);
+                set_stroke(content, 0.45, 0.35);
+                stroke_pdf_rect(content, rect_to_pdf(trim, full_height));
+                set_solid_dash(content);
+            }
+            set_dash(content, &[3.0, 2.0]);
+            set_stroke(content, 0.15, 0.45);
+            for line in &geometry.score_lines {
+                stroke_pdf_line(content, line_to_pdf(*line, full_height));
+            }
+            set_solid_dash(content);
+            set_stroke(content, 0.35, 0.5);
+            centered_label(
+                content,
+                geometry.back_panel,
+                &format!(
+                    "BACK {:.1} x {:.1} MM",
+                    geometry.trim_width_mm, geometry.trim_height_mm
+                ),
+                full_height,
+            );
+            centered_label(
+                content,
+                geometry.front_panel,
+                &format!(
+                    "FRONT {:.1} x {:.1} MM",
+                    geometry.trim_width_mm, geometry.trim_height_mm
+                ),
+                full_height,
+            );
+            centered_label(
+                content,
+                geometry.spine_panel,
+                &format!("SPINE {:.1} MM", geometry.spine_width_mm),
+                full_height,
+            );
+        }
+        CoverStyle::Hardcover => {
+            set_dash(content, &[2.0, 2.0]);
+            set_stroke(content, 0.45, 0.35);
+            stroke_pdf_rect(content, rect_to_pdf(geometry.case_rect, full_height));
+            for board in &geometry.boards {
+                stroke_pdf_rect(content, rect_to_pdf(*board, full_height));
+            }
+            if let Some(strip) = geometry.spine_strip {
+                stroke_pdf_rect(content, rect_to_pdf(strip, full_height));
+            }
+            set_solid_dash(content);
+            set_dash(content, &[3.0, 2.0]);
+            set_stroke(content, 0.15, 0.45);
+            for line in &geometry.hinge_lines {
+                stroke_pdf_line(content, line_to_pdf(*line, full_height));
+            }
+            set_solid_dash(content);
+            if let Some(gesso) = geometry.gesso_panel {
+                set_dash(content, &[1.0, 2.0]);
+                set_stroke(content, 0.42, 0.35);
+                stroke_pdf_rect(content, rect_to_pdf(gesso, full_height));
+                set_solid_dash(content);
+                centered_label(
+                    content,
+                    gesso,
+                    &format!("GESSO PANEL {:.1} x {:.1} MM", gesso.width, gesso.height),
+                    full_height,
+                );
+            }
+            set_stroke(content, 0.35, 0.5);
+            centered_label(
+                content,
+                geometry.back_panel,
+                &format!(
+                    "BACK BOARD {:.1} x {:.1} MM",
+                    geometry.back_panel.width, geometry.back_panel.height
+                ),
+                full_height,
+            );
+            centered_label(
+                content,
+                geometry.front_panel,
+                &format!(
+                    "FRONT BOARD {:.1} x {:.1} MM",
+                    geometry.front_panel.width, geometry.front_panel.height
+                ),
+                full_height,
+            );
+            if let Some(strip) = geometry.spine_strip {
+                centered_label(
+                    content,
+                    strip,
+                    &format!("SPINE STRIP {:.1} MM", strip.width),
+                    full_height,
+                );
+            }
+        }
+    }
+
+    set_stroke(content, 0.0, 0.4);
+    dimension_h(
+        content,
+        geometry.full_width_mm,
+        5.0,
+        full_height,
+        0.0,
+        &format!("{:.1} MM", geometry.full_width_mm),
+    );
+    dimension_v(
+        content,
+        geometry.full_height_mm,
+        5.0,
+        &format!("{:.1} MM", geometry.full_height_mm),
+    );
+    dimension_h(
+        content,
+        geometry.spine_width_mm,
+        geometry.spine_panel.y + 8.0,
+        full_height,
+        geometry.spine_panel.x,
+        &format!("SPINE {:.1} MM", geometry.spine_width_mm),
+    );
+}
+
+fn cut_list_line(geometry: &CoverGeometry) -> String {
+    match geometry.style {
+        CoverStyle::Softcover => format!(
+            "FULL WRAP {:.1} x {:.1} MM  /  TRIM {:.1} x {:.1} MM  /  SPINE {:.1} MM  /  BLEED {:.1} MM",
+            geometry.full_width_mm,
+            geometry.full_height_mm,
+            geometry.trim_width_mm,
+            geometry.trim_height_mm,
+            geometry.spine_width_mm,
+            geometry.bleed_mm
+        ),
+        CoverStyle::Hardcover => {
+            let board = geometry
+                .pieces
+                .iter()
+                .find(|piece| piece.name == "Front Board");
+            let strip = geometry
+                .pieces
+                .iter()
+                .find(|piece| piece.name == "Spine Strip");
+            format!(
+                "CLOTH WRAP {:.1} x {:.1} MM  /  BOARDS {:.1} x {:.1} MM x2  /  SPINE STRIP {:.1} x {:.1} MM  /  TURN-IN {:.1} MM",
+                geometry.full_width_mm,
+                geometry.full_height_mm,
+                board.map(|piece| piece.width_mm).unwrap_or_default(),
+                board.map(|piece| piece.height_mm).unwrap_or_default(),
+                strip.map(|piece| piece.width_mm).unwrap_or_default(),
+                strip.map(|piece| piece.height_mm).unwrap_or_default(),
+                geometry.turn_in_mm
+            )
+        }
+    }
+}
+
+fn draw_registration_marks(
+    content: &mut String,
+    page_width_pt: f64,
+    page_height_pt: f64,
+    margin_pt: f64,
+) {
+    set_stroke(content, 0.0, 0.5);
+    let length = 4.0 * PT_PER_MM;
+    for (x, y) in [
+        (margin_pt, margin_pt),
+        (page_width_pt - margin_pt, margin_pt),
+        (margin_pt, page_height_pt - margin_pt),
+        (page_width_pt - margin_pt, page_height_pt - margin_pt),
+    ] {
+        let _ = writeln!(
+            content,
+            "{} {} m {} {} l S\n{} {} m {} {} l S\n{} {} m {} {} l S",
+            number(x - length),
+            number(y),
+            number(x + length),
+            number(y),
+            number(x),
+            number(y - length),
+            number(x),
+            number(y + length),
+            number(x),
+            number(y),
+            number(x),
+            number(y)
+        );
+        let _ = writeln!(
+            content,
+            "{} {} {} {} re S",
+            number(x - 2.5),
+            number(y - 2.5),
+            5.0,
+            5.0
+        );
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PdfRect {
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+}
+
+fn rect_to_pdf(rect: RectMm, full_height_mm: f64) -> PdfRect {
+    PdfRect {
+        x0: mm_to_pt(rect.x),
+        y0: mm_to_pt(full_height_mm - rect.bottom()),
+        x1: mm_to_pt(rect.right()),
+        y1: mm_to_pt(full_height_mm - rect.y),
+    }
+}
+
+fn line_to_pdf(line: LineMm, full_height_mm: f64) -> (f64, f64, f64, f64) {
+    (
+        mm_to_pt(line.a.x),
+        mm_to_pt(full_height_mm - line.a.y),
+        mm_to_pt(line.b.x),
+        mm_to_pt(full_height_mm - line.b.y),
+    )
+}
+
+fn stroke_pdf_rect(content: &mut String, rect: PdfRect) {
+    let _ = writeln!(
+        content,
+        "{} {} {} {} re S",
+        number(rect.x0),
+        number(rect.y0),
+        number(rect.x1 - rect.x0),
+        number(rect.y1 - rect.y0)
+    );
+}
+
+fn stroke_pdf_line(content: &mut String, line: (f64, f64, f64, f64)) {
+    let _ = writeln!(
+        content,
+        "{} {} m {} {} l S",
+        number(line.0),
+        number(line.1),
+        number(line.2),
+        number(line.3)
+    );
+}
+
+fn set_stroke(content: &mut String, gray: f64, width: f64) {
+    let _ = writeln!(content, "{} G\n{} w", number(gray), number(width));
+}
+
+fn set_dash(content: &mut String, pattern: &[f64]) {
+    let pattern = pattern
+        .iter()
+        .map(|value| number(*value))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let _ = writeln!(content, "[{pattern}] 0 d");
+}
+
+fn set_solid_dash(content: &mut String) {
+    content.push_str("[] 0 d\n");
+}
+
+fn draw_crop_ticks(content: &mut String, rect: PdfRect, length: f64) {
+    let gap = 1.0 * PT_PER_MM;
+    for (x, y, sx, sy) in [
+        (rect.x0, rect.y0, -1.0, -1.0),
+        (rect.x1, rect.y0, 1.0, -1.0),
+        (rect.x0, rect.y1, -1.0, 1.0),
+        (rect.x1, rect.y1, 1.0, 1.0),
+    ] {
+        let x_edge = x + sx * gap;
+        let y_edge = y + sy * gap;
+        let _ = writeln!(
+            content,
+            "{} {} m {} {} l S\n{} {} m {} {} l S",
+            number(x_edge),
+            number(y_edge),
+            number(x_edge + sx * length),
+            number(y_edge),
+            number(x_edge),
+            number(y_edge),
+            number(x_edge),
+            number(y_edge + sy * length)
+        );
+    }
+}
+
+fn dimension_h(
+    content: &mut String,
+    value: f64,
+    y_mm: f64,
+    full_height_mm: f64,
+    x0_mm: f64,
+    label: &str,
+) {
+    let y = mm_to_pt(full_height_mm - y_mm);
+    let x0 = mm_to_pt(x0_mm);
+    let x1 = mm_to_pt(x0_mm + value);
+    let tick = 1.5 * PT_PER_MM;
+    let _ = writeln!(
+        content,
+        "{} {} m {} {} l S\n{} {} m {} {} l S\n{} {} m {} {} l S",
+        number(x0),
+        number(y),
+        number(x1),
+        number(y),
+        number(x0),
+        number(y - tick),
+        number(x0),
+        number(y + tick),
+        number(x1),
+        number(y - tick),
+        number(x1),
+        number(y + tick)
+    );
+    let width = label.chars().count() as f64 * 3.0;
+    pdf_text(
+        content,
+        (x0 + x1) * 0.5 - width * 0.5,
+        y + 2.0 * PT_PER_MM,
+        5.5,
+        label,
+    );
+}
+
+fn dimension_v(content: &mut String, value: f64, x_mm: f64, label: &str) {
+    let x = mm_to_pt(x_mm);
+    let y0 = 0.0;
+    let y1 = mm_to_pt(value);
+    let tick = 1.5 * PT_PER_MM;
+    let _ = writeln!(
+        content,
+        "{} {} m {} {} l S\n{} {} m {} {} l S\n{} {} m {} {} l S",
+        number(x),
+        number(y0),
+        number(x),
+        number(y1),
+        number(x - tick),
+        number(y0),
+        number(x + tick),
+        number(y0),
+        number(x - tick),
+        number(y1),
+        number(x + tick),
+        number(y1)
+    );
+    pdf_text(content, x + 2.0 * PT_PER_MM, y1 * 0.5, 5.5, label);
+}
+
+fn centered_label(content: &mut String, rect: RectMm, label: &str, full_height_mm: f64) {
+    let x = mm_to_pt(rect.center().x) - label.chars().count() as f64 * 1.7;
+    let y = mm_to_pt(full_height_mm - rect.center().y);
+    pdf_text(content, x, y, 5.5, label);
+}
+
+fn pdf_text(content: &mut String, x: f64, y: f64, size: f64, text: &str) {
+    let _ = writeln!(
+        content,
+        "BT\n/F1 {} Tf\n0 g\n1 0 0 1 {} {} Tm\n({}) Tj\nET",
+        number(size),
+        number(x),
+        number(y),
+        escape_pdf_string(text)
+    );
+}
+
+fn escape_pdf_string(value: &str) -> String {
+    let mut output = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '\\' => output.push_str("\\\\"),
+            '(' => output.push_str("\\("),
+            ')' => output.push_str("\\)"),
+            character if character.is_ascii() => output.push(character),
+            _ => output.push('?'),
+        }
+    }
+    output
+}
+
+fn pdf_text_string(value: &str) -> Object {
+    if value.is_ascii() {
+        Object::string_literal(value)
+    } else {
+        let mut bytes = vec![0xFE, 0xFF];
+        for unit in value.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_be_bytes());
+        }
+        Object::String(bytes, lopdf::StringFormat::Literal)
+    }
+}
+
+fn object_array(values: &[f64]) -> Object {
+    Object::Array(
+        values
+            .iter()
+            .map(|value| Object::Real(*value as f32))
+            .collect(),
+    )
+}
+
+fn number(value: f64) -> String {
+    if value.abs() < 0.000_5 {
+        "0".to_string()
+    } else {
+        format!("{value:.3}")
+    }
+}
+
+fn encode_png_300_dpi(raster: &RasterImage) -> Result<Vec<u8>> {
+    let mut output = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut output, raster.width, raster.height);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_pixel_dims(Some(png::PixelDimensions {
+            xppu: PX_PER_METER_300_DPI,
+            yppu: PX_PER_METER_300_DPI,
+            unit: png::Unit::Meter,
+        }));
+        let mut writer = encoder
+            .write_header()
+            .context("Could not start the PNG encoder")?;
+        writer
+            .write_image_data(&raster.rgb)
+            .context("Could not write the 300 DPI PNG")?;
+        writer
+            .finish()
+            .context("Could not finish the 300 DPI PNG")?;
+    }
+    Ok(output)
+}
+
+fn save_document(mut document: Document, path: &Path) -> Result<u64> {
+    let mut bytes = Vec::new();
+    document
+        .save_to(&mut bytes)
+        .with_context(|| format!("Could not serialize {}", path.display()))?;
+    save_bytes_atomic(path, &bytes)
+}
+
+fn save_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<u64> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).with_context(|| format!("Could not create {}", parent.display()))?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("Could not create a temporary file in {}", parent.display()))?;
+    temporary.write_all(bytes)?;
+    temporary.as_file().sync_all()?;
+    temporary
+        .persist(path)
+        .map_err(|error| error.error)
+        .with_context(|| format!("Could not replace {}", path.display()))?;
+    Ok(bytes.len() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cover_calc::{BoardPreset, TemplateSheet, TextPaper};
+    use crate::cover_calc::{CoverSettings, CoverStyle};
+    use lopdf::Document;
+
+    fn close(actual: f64, expected: f64) {
+        assert!(
+            (actual - expected).abs() < 0.02,
+            "expected {expected}, got {actual}"
+        );
+    }
+
+    fn softcover() -> (CoverSettings, CoverGeometry) {
+        let settings = CoverSettings {
+            style: CoverStyle::Softcover,
+            trim_width_mm: 148.0,
+            trim_height_mm: 210.0,
+            sheet_count: 100,
+            swell_percent: 0.0,
+            softcover_bleed: true,
+            softcover_bleed_mm: 3.0,
+            ..CoverSettings::default()
+        };
+        let geometry = settings.build_geometry().expect("geometry");
+        (settings, geometry)
+    }
+
+    fn hardcover() -> (CoverSettings, CoverGeometry) {
+        let settings = CoverSettings {
+            style: CoverStyle::Hardcover,
+            trim_width_mm: 148.0,
+            trim_height_mm: 210.0,
+            sheet_count: 120,
+            swell_percent: 0.0,
+            paper: TextPaper::Bond20ShortGrain,
+            board: BoardPreset::Pt60,
+            template_sheet: TemplateSheet::LetterLandscape,
+            ..CoverSettings::default()
+        };
+        let geometry = settings.build_geometry().expect("geometry");
+        (settings, geometry)
+    }
+
+    fn page_boxes(path: &Path) -> Vec<[f64; 4]> {
+        let document = Document::load(path).expect("load PDF");
+        document
+            .get_pages()
+            .values()
+            .map(|page_id| {
+                let page = document.get_dictionary(*page_id).expect("page");
+                let media = page.get(b"MediaBox").expect("MediaBox").as_array().unwrap();
+                [
+                    media[0].as_float().unwrap() as f64,
+                    media[1].as_float().unwrap() as f64,
+                    media[2].as_float().unwrap() as f64,
+                    media[3].as_float().unwrap() as f64,
+                ]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn tiling_counts_and_offsets_are_one_to_one() {
+        let tiles = tile_layout(351.0, 253.0, 279.4, 215.9, 10.0, 10.0).expect("tiles");
+        assert_eq!(tiles.len(), 4);
+        assert_eq!((tiles[0].columns, tiles[0].rows), (2, 2));
+        close(tiles[0].offset_x_mm, 0.0);
+        close(tiles[1].offset_x_mm, 249.4);
+        close(tiles[2].offset_y_mm, 185.9);
+        let single = tile_layout(300.0, 200.0, 431.8, 279.4, 10.0, 10.0).expect("tiles");
+        assert_eq!(single.len(), 1);
+    }
+
+    #[test]
+    fn template_pdf_tiles_and_uses_exact_sheet_sizes() {
+        let (settings, geometry) = hardcover();
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("template.pdf");
+        let report = export_template_pdf(&geometry, &settings, &path).expect("template");
+        let expected = template_page_count(&geometry, &settings).expect("count");
+        assert_eq!(report.pages, expected);
+        assert!(report.pages > 1);
+        let boxes = page_boxes(&path);
+        assert_eq!(boxes.len(), expected);
+        for media in boxes {
+            close(media[2], 279.4 * PT_PER_MM);
+            close(media[3], 215.9 * PT_PER_MM);
+        }
+    }
+
+    #[test]
+    fn small_case_template_fits_one_tabloid_sheet() {
+        let (mut settings, geometry) = hardcover();
+        settings.template_sheet = TemplateSheet::TabloidLandscape;
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("template.pdf");
+        let report = export_template_pdf(&geometry, &settings, &path).expect("template");
+        assert_eq!(report.pages, 1);
+    }
+
+    #[test]
+    fn print_pdf_page_matches_full_cover_dimensions() {
+        let (_settings, geometry) = softcover();
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("cover.pdf");
+        let report = export_print_pdf(&geometry, &CoverArtwork::default(), &path).expect("pdf");
+        assert_eq!(report.pages, 1);
+        assert_eq!(report.pixel_size, Some(geometry.pixel_size_300()));
+        let boxes = page_boxes(&path);
+        close(boxes[0][2], geometry.full_width_mm * PT_PER_MM);
+        close(boxes[0][3], geometry.full_height_mm * PT_PER_MM);
+        let pixel_size = report.pixel_size.expect("pixel size");
+        let effective_dpi = f64::from(pixel_size.0) / (boxes[0][2] / 72.0);
+        assert!((effective_dpi - 300.0).abs() < 0.5);
+        let document = Document::load(&path).expect("load");
+        let image = document.objects.values().find_map(|object| {
+            let Object::Stream(stream) = object else {
+                return None;
+            };
+            stream
+                .dict
+                .get(b"Subtype")
+                .ok()
+                .and_then(|value| value.as_name().ok())
+                .filter(|name| *name == b"Image")
+                .map(|_| stream)
+        });
+        let image = image.expect("image XObject");
+        let expected = geometry.pixel_size_300();
+        assert_eq!(
+            image.dict.get(b"Width").unwrap().as_i64().unwrap(),
+            i64::from(expected.0)
+        );
+        assert_eq!(
+            image.dict.get(b"Height").unwrap().as_i64().unwrap(),
+            i64::from(expected.1)
+        );
+    }
+
+    #[test]
+    fn png_has_exact_300_dpi_pixel_dimensions_and_phys() {
+        let (_settings, geometry) = softcover();
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("cover.png");
+        let report = export_print_png(&geometry, &CoverArtwork::default(), &path).expect("png");
+        let (expected_width, expected_height) = geometry.pixel_size_300();
+        assert_eq!(report.pixel_size, Some((expected_width, expected_height)));
+        let decoder = png::Decoder::new(std::io::BufReader::new(
+            fs::File::open(&path).expect("open png"),
+        ));
+        let reader = decoder.read_info().expect("png info");
+        assert_eq!(
+            (reader.info().width, reader.info().height),
+            (expected_width, expected_height)
+        );
+        let dims = reader.info().pixel_dims.expect("pHYs");
+        assert_eq!(dims.xppu, PX_PER_METER_300_DPI);
+        assert_eq!(dims.yppu, PX_PER_METER_300_DPI);
+        assert_eq!(dims.unit, png::Unit::Meter);
+    }
+}

@@ -128,6 +128,22 @@ impl SourceInfo {
         }
     }
 
+    /// A stable trim size for cover syncing. Uniform PDFs use their exact page
+    /// size; mixed PDFs use the median width and height across all pages.
+    pub fn representative_page_size(&self) -> Option<(f64, f64)> {
+        if let Some(size) = self.uniform_page_size() {
+            return Some(size);
+        }
+        if self.pages.is_empty() {
+            return None;
+        }
+        let mut widths: Vec<f64> = self.pages.iter().map(|page| page.width_pt).collect();
+        let mut heights: Vec<f64> = self.pages.iter().map(|page| page.height_pt).collect();
+        widths.sort_by(f64::total_cmp);
+        heights.sort_by(f64::total_cmp);
+        Some((widths[widths.len() / 2], heights[heights.len() / 2]))
+    }
+
     pub fn page_size_range(&self) -> Option<((f64, f64), (f64, f64))> {
         let first = self.pages.first()?;
         let mut min = (first.width_pt, first.height_pt);
@@ -1401,6 +1417,41 @@ mod tests {
     #[test]
     fn pdf_string_escaping() {
         assert_eq!(escape_pdf_string("Sig 01 / (A)"), "Sig 01 / \\(A\\)");
+    }
+
+    #[test]
+    fn representative_page_size_uses_median_for_mixed_pdfs() {
+        let info = SourceInfo {
+            path: PathBuf::from("mixed.pdf"),
+            title: "Mixed".to_string(),
+            pdf_version: "1.4".to_string(),
+            pages: vec![
+                SourcePage {
+                    number: 1,
+                    width_pt: 400.0,
+                    height_pt: 600.0,
+                    rotation: 0,
+                    user_unit: 1.0,
+                },
+                SourcePage {
+                    number: 2,
+                    width_pt: 500.0,
+                    height_pt: 700.0,
+                    rotation: 0,
+                    user_unit: 1.0,
+                },
+                SourcePage {
+                    number: 3,
+                    width_pt: 600.0,
+                    height_pt: 800.0,
+                    rotation: 0,
+                    user_unit: 1.0,
+                },
+            ],
+            fingerprint: None,
+        };
+        assert!(info.uniform_page_size().is_none());
+        assert_eq!(info.representative_page_size(), Some((500.0, 700.0)));
     }
 
     #[test]
