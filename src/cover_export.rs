@@ -17,6 +17,8 @@ use crate::cover_calc::{
 };
 use crate::layout::PT_PER_MM;
 
+const MAX_TEMPLATE_PAGES: usize = 4096;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CoverExportKind {
     TemplatePdf,
@@ -88,6 +90,12 @@ pub fn tile_layout(
     {
         bail!("The template sheet size must be positive.");
     }
+    if !margin_mm.is_finite() || margin_mm < 0.0 {
+        bail!("The template margin must be a non-negative finite number.");
+    }
+    if !overlap_mm.is_finite() {
+        bail!("The template overlap must be a finite number.");
+    }
     let printable_width = sheet_width_mm - margin_mm * 2.0;
     let printable_height = sheet_height_mm - margin_mm * 2.0;
     if printable_width <= 10.0 || printable_height <= 10.0 {
@@ -98,7 +106,14 @@ pub fn tile_layout(
     }
     let columns = tile_count(full_width_mm, printable_width, overlap_mm);
     let rows = tile_count(full_height_mm, printable_height, overlap_mm);
-    let mut tiles = Vec::with_capacity(columns * rows);
+    let page_count = columns.saturating_mul(rows);
+    if page_count > MAX_TEMPLATE_PAGES {
+        bail!(
+            "The cover would require {page_count} template pages; the limit is {MAX_TEMPLATE_PAGES}. \
+             Reduce the cover size or use a larger template sheet."
+        );
+    }
+    let mut tiles = Vec::with_capacity(page_count);
     for row in 0..rows {
         for column in 0..columns {
             let offset_x = column as f64 * (printable_width - overlap_mm);
@@ -224,15 +239,17 @@ pub fn export_print_pdf(
     path: &Path,
 ) -> Result<CoverExportReport> {
     let started = Instant::now();
+    validate_print_page_size(geometry)?;
     let raster = render_cover_raster(geometry, artwork, DPI_300)?;
-    let bytes = save_document(build_print_document(geometry, &raster)?, path)?;
+    let pixel_size = (raster.width, raster.height);
+    let bytes = save_document(build_print_document(geometry, raster)?, path)?;
     Ok(CoverExportReport {
         path: path.to_path_buf(),
         kind: CoverExportKind::PrintPdf,
         pages: 1,
         width_mm: geometry.full_width_mm,
         height_mm: geometry.full_height_mm,
-        pixel_size: Some((raster.width, raster.height)),
+        pixel_size: Some(pixel_size),
         bytes,
         duration_ms: started.elapsed().as_millis(),
     })
@@ -259,8 +276,7 @@ pub fn export_print_png(
     })
 }
 
-fn build_print_document(geometry: &CoverGeometry, raster: &RasterImage) -> Result<Document> {
-    let mut document = Document::with_version("1.4");
+fn validate_print_page_size(geometry: &CoverGeometry) -> Result<()> {
     let width_pt = mm_to_pt(geometry.full_width_mm);
     let height_pt = mm_to_pt(geometry.full_height_mm);
     if width_pt > 14_400.0 || height_pt > 14_400.0 {
@@ -271,6 +287,14 @@ fn build_print_document(geometry: &CoverGeometry, raster: &RasterImage) -> Resul
             geometry.full_height_mm
         );
     }
+    Ok(())
+}
+
+fn build_print_document(geometry: &CoverGeometry, raster: RasterImage) -> Result<Document> {
+    let mut document = Document::with_version("1.4");
+    let width_pt = mm_to_pt(geometry.full_width_mm);
+    let height_pt = mm_to_pt(geometry.full_height_mm);
+    validate_print_page_size(geometry)?;
     let mut image_stream = Stream::new(
         dictionary! {
             "Type" => "XObject",
@@ -280,7 +304,7 @@ fn build_print_document(geometry: &CoverGeometry, raster: &RasterImage) -> Resul
             "ColorSpace" => "DeviceRGB",
             "BitsPerComponent" => 8,
         },
-        raster.rgb.clone(),
+        raster.rgb,
     );
     image_stream.compress()?;
     let image_id = document.add_object(Object::Stream(image_stream));
@@ -374,50 +398,58 @@ fn template_page_content(
     draw_template_geometry(&mut content, geometry, settings);
     content.push_str("Q\n");
 
+    // The full-wrap cut outline and page-corner registration marks are the
+    // alignment references. Keeping the outer margin free for headers and
+    // footers avoids the clipped-corner-tick problem of earlier templates.
+    let compact = margin < 8.0;
+    let header_font = if compact { 4.8 } else { 6.5 };
+    let footer_font = if compact { 4.8 } else { 6.0 };
+    let header_first = page_height_pt - mm_to_pt(margin * if compact { 0.45 } else { 0.30 });
+    let header_second = page_height_pt - mm_to_pt(margin * 0.68);
+    let footer_first = mm_to_pt(margin * if compact { 0.45 } else { 0.68 });
+    let footer_second = mm_to_pt(margin * 0.30);
+
     let header = format!(
         "FOLIOFOLD {}  /  COVER & CASE CUTTING + SCORING TEMPLATE  /  {}  /  1:1 MM",
         env!("CARGO_PKG_VERSION"),
         geometry.style.short_label().to_uppercase()
     );
-    pdf_text(
-        &mut content,
-        margin_pt,
-        page_height_pt - 7.0 * PT_PER_MM,
-        7.0,
-        &header,
-    );
-    let tile_header = format!(
-        "TILE {:02}/{:02}  /  COLUMN {} OF {}  /  ROW {} OF {}  /  OVERLAP {:.1} MM",
-        tile.index,
-        tile_total,
-        tile.column,
-        tile.columns,
-        tile.row,
-        tile.rows,
-        settings.template_overlap_mm
-    );
-    pdf_text(
-        &mut content,
-        margin_pt,
-        page_height_pt - 11.0 * PT_PER_MM,
-        6.0,
-        &tile_header,
-    );
+    pdf_text(&mut content, margin_pt, header_first, header_font, &header);
+    if !compact {
+        let tile_header = format!(
+            "TILE {:02}/{:02}  /  COLUMN {} OF {}  /  ROW {} OF {}  /  OVERLAP {:.1} MM",
+            tile.index,
+            tile_total,
+            tile.column,
+            tile.columns,
+            tile.row,
+            tile.rows,
+            settings.template_overlap_mm
+        );
+        pdf_text(
+            &mut content,
+            margin_pt,
+            header_second,
+            header_font - 0.7,
+            &tile_header,
+        );
+    }
 
-    let footer_y = 10.0 * PT_PER_MM;
     let footer = format!(
         "CUT SOLID  /  SCORE + FOLD DASHED  /  GUIDE DOTTED  /  SHEET {}/{}  /  {:.1} x {:.1} MM",
         tile.index, tile_total, geometry.full_width_mm, geometry.full_height_mm
     );
-    pdf_text(&mut content, margin_pt, footer_y, 6.0, &footer);
-    let pieces = cut_list_line(geometry);
-    pdf_text(
-        &mut content,
-        margin_pt,
-        footer_y - 3.5 * PT_PER_MM,
-        5.8,
-        &pieces,
-    );
+    pdf_text(&mut content, margin_pt, footer_first, footer_font, &footer);
+    if !compact {
+        let pieces = cut_list_line(geometry);
+        pdf_text(
+            &mut content,
+            margin_pt,
+            footer_second,
+            footer_font - 0.2,
+            &pieces,
+        );
+    }
 
     draw_registration_marks(&mut content, page_width_pt, page_height_pt, margin_pt);
     content
@@ -432,7 +464,6 @@ fn draw_template_geometry(
     let cut = rect_to_pdf(geometry.full_rect(), full_height);
     set_stroke(content, 0.0, 0.6);
     stroke_pdf_rect(content, cut);
-    draw_crop_ticks(content, cut, 4.0 * PT_PER_MM);
 
     match geometry.style {
         CoverStyle::Softcover => {
@@ -605,7 +636,7 @@ fn draw_registration_marks(
     margin_pt: f64,
 ) {
     set_stroke(content, 0.0, 0.5);
-    let length = 4.0 * PT_PER_MM;
+    let length = (margin_pt * 0.30).clamp(2.0, 4.0 * PT_PER_MM);
     for (x, y) in [
         (margin_pt, margin_pt),
         (page_width_pt - margin_pt, margin_pt),
@@ -704,31 +735,6 @@ fn set_solid_dash(content: &mut String) {
     content.push_str("[] 0 d\n");
 }
 
-fn draw_crop_ticks(content: &mut String, rect: PdfRect, length: f64) {
-    let gap = 1.0 * PT_PER_MM;
-    for (x, y, sx, sy) in [
-        (rect.x0, rect.y0, -1.0, -1.0),
-        (rect.x1, rect.y0, 1.0, -1.0),
-        (rect.x0, rect.y1, -1.0, 1.0),
-        (rect.x1, rect.y1, 1.0, 1.0),
-    ] {
-        let x_edge = x + sx * gap;
-        let y_edge = y + sy * gap;
-        let _ = writeln!(
-            content,
-            "{} {} m {} {} l S\n{} {} m {} {} l S",
-            number(x_edge),
-            number(y_edge),
-            number(x_edge + sx * length),
-            number(y_edge),
-            number(x_edge),
-            number(y_edge),
-            number(x_edge),
-            number(y_edge + sy * length)
-        );
-    }
-}
-
 fn dimension_h(
     content: &mut String,
     value: f64,
@@ -792,9 +798,19 @@ fn dimension_v(content: &mut String, value: f64, x_mm: f64, label: &str) {
 }
 
 fn centered_label(content: &mut String, rect: RectMm, label: &str, full_height_mm: f64) {
-    let x = mm_to_pt(rect.center().x) - label.chars().count() as f64 * 1.7;
+    let available = mm_to_pt(rect.width) * 0.92;
+    let estimated_at_full_size = label.chars().count() as f64 * 5.5 * 0.55;
+    let scale = (available / estimated_at_full_size.max(0.1)).min(1.0);
+    let size = (5.5 * scale).clamp(3.0, 5.5);
+    if size < 3.5 || estimated_at_full_size * (size / 5.5) > available + 1.0 {
+        // Labels on very narrow spine strips would overlap the boards. The
+        // cut list/footer still carries the exact dimension.
+        return;
+    }
+    let width = label.chars().count() as f64 * size * 0.55;
+    let x = mm_to_pt(rect.center().x) - width * 0.5;
     let y = mm_to_pt(full_height_mm - rect.center().y);
-    pdf_text(content, x, y, 5.5, label);
+    pdf_text(content, x, y, size, label);
 }
 
 fn pdf_text(content: &mut String, x: f64, y: f64, size: f64, text: &str) {
@@ -973,6 +989,9 @@ mod tests {
         close(tiles[2].offset_y_mm, 185.9);
         let single = tile_layout(300.0, 200.0, 431.8, 279.4, 10.0, 10.0).expect("tiles");
         assert_eq!(single.len(), 1);
+        assert!(tile_layout(351.0, 253.0, 279.4, 215.9, f64::NAN, 10.0).is_err());
+        assert!(tile_layout(351.0, 253.0, 279.4, 215.9, -1.0, 10.0).is_err());
+        assert!(tile_layout(351.0, 253.0, 279.4, 215.9, 10.0, f64::NAN).is_err());
     }
 
     #[test]
@@ -1000,6 +1019,18 @@ mod tests {
         let path = directory.path().join("template.pdf");
         let report = export_template_pdf(&geometry, &settings, &path).expect("template");
         assert_eq!(report.pages, 1);
+    }
+
+    #[test]
+    fn compact_template_margin_still_exports() {
+        let (mut settings, geometry) = hardcover();
+        settings.template_margin_mm = 3.0;
+        settings.template_overlap_mm = 3.0;
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("compact-template.pdf");
+        let report = export_template_pdf(&geometry, &settings, &path).expect("compact template");
+        assert!(report.pages > 0);
+        assert!(path.is_file());
     }
 
     #[test]

@@ -722,6 +722,7 @@ fn export_card(app: &mut FolioFoldApp, ui: &mut Ui) {
             .map(|geometry| geometry.pixel_size(DPI_300))
             .unwrap_or((0, 0));
         let ready = !app.cover.exporting && app.cover.loading_art.is_none() && geometry.is_some();
+        let template_ready = ready && template_pages.is_some();
         ui.add_space(4.0);
         let template_label = if app.cover.exporting {
             "Building cover export…"
@@ -730,7 +731,7 @@ fn export_card(app: &mut FolioFoldApp, ui: &mut Ui) {
         };
         if ui
             .add_enabled(
-                ready,
+                template_ready,
                 egui::Button::new(RichText::new(template_label).size(10.0))
                     .fill(theme::ACCENT_DIM)
                     .min_size(Vec2::new(ui.available_width(), 31.0)),
@@ -748,6 +749,12 @@ fn export_card(app: &mut FolioFoldApp, ui: &mut Ui) {
                 ))
                 .size(8.0)
                 .color(theme::FAINT),
+            );
+        } else if geometry.is_some() {
+            ui.label(
+                RichText::new("Template tiling is invalid for the current cover settings.")
+                    .size(8.0)
+                    .color(theme::WARNING),
             );
         }
         ui.add_space(4.0);
@@ -849,10 +856,10 @@ pub fn export_dialog(app: &mut FolioFoldApp, kind: CoverExportKind) {
     if path.extension().is_none() {
         path.set_extension(kind.extension());
     }
-    if app
-        .source
-        .as_ref()
-        .is_some_and(|source| source.path == path)
+    let source_path = app.source.as_ref().map(|source| source.path.clone());
+    if source_path
+        .as_deref()
+        .is_some_and(|source| crate::pdf::paths_conflict(source, &path))
     {
         crate::app::show_error_dialog(
             "FolioFold — Cover Export",
@@ -861,7 +868,8 @@ pub fn export_dialog(app: &mut FolioFoldApp, kind: CoverExportKind) {
         return;
     }
     let context = app.ctx.clone();
-    app.cover.start_export(kind, path, &context);
+    app.cover
+        .start_export(kind, path, source_path.as_deref(), &context);
 }
 
 fn legend_card(ui: &mut Ui) {
@@ -1284,13 +1292,8 @@ fn draw_guides(
                 5.0,
                 3.0,
             );
-            dashed_rect(
-                painter,
-                view.rect(geometry.turn_in_rect.unwrap_or(geometry.full_rect())),
-                theme::TRIM_MARK,
-                5.0,
-                3.0,
-            );
+            let miter = (geometry.turn_in_mm as f32 * view.scale * 0.45).clamp(4.0, 18.0);
+            draw_corner_miters(painter, full, miter, theme::TRIM_MARK);
             for board in &geometry.boards {
                 dashed_rect(painter, view.rect(*board), theme::ACCENT, 5.0, 3.0);
             }
@@ -1370,11 +1373,21 @@ fn draw_spine_text_preview(
     if panel.width() < 3.0 || panel.height() < 3.0 {
         return;
     }
-    let font_px = (style.size_mm as f32 * view.scale).clamp(5.0, 220.0);
+    let mut font_px = (style.size_mm as f32 * view.scale).clamp(5.0, 220.0);
     let color = Color32::from_rgb(style.color[0], style.color[1], style.color[2]);
-    let galley = painter.layout_no_wrap(text.to_string(), FontId::proportional(font_px), color);
-    let text_size = galley.size();
+    let mut galley = painter.layout_no_wrap(text.to_string(), FontId::proportional(font_px), color);
     let padding = style.padding_mm as f32 * view.scale;
+    let available_width = (panel.width() * 0.92).max(1.0);
+    let available_height = (panel.height() - padding * 2.0).max(1.0);
+    let mut text_size = galley.size();
+    let fit = (available_width / text_size.y.max(1.0))
+        .min(available_height / text_size.x.max(1.0))
+        .min(1.0);
+    if fit < 1.0 {
+        font_px = (font_px * fit).max(4.0);
+        galley = painter.layout_no_wrap(text.to_string(), FontId::proportional(font_px), color);
+        text_size = galley.size();
+    }
     let visual_height = text_size.x;
     let center_y = match style.alignment {
         SpineTextAlign::Start => panel.top() + padding + visual_height * 0.5,
@@ -1512,6 +1525,24 @@ fn draw_label(painter: &egui::Painter, position: Pos2, label: &str, color: Color
         FontId::proportional(size),
         color,
     );
+}
+
+fn draw_corner_miters(painter: &egui::Painter, rect: Rect, length: f32, color: Color32) {
+    let stroke = Stroke::new(1.0, color);
+    for (corner, dx, dy) in [
+        (rect.left_top(), 1.0, 1.0),
+        (rect.right_top(), -1.0, 1.0),
+        (rect.right_bottom(), -1.0, -1.0),
+        (rect.left_bottom(), 1.0, -1.0),
+    ] {
+        painter.line_segment(
+            [
+                corner,
+                Pos2::new(corner.x + dx * length, corner.y + dy * length),
+            ],
+            stroke,
+        );
+    }
 }
 
 fn dashed_rect(painter: &egui::Painter, rect: Rect, color: Color32, dash: f32, gap: f32) {

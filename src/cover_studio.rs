@@ -14,7 +14,7 @@ use crate::cover_export::{
     CoverExportReport,
 };
 use crate::impose::ImpositionPlan;
-use crate::pdf::{sanitized_base_name, SourceInfo};
+use crate::pdf::{paths_conflict, sanitized_base_name, SourceInfo};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArtSlot {
@@ -114,15 +114,23 @@ impl CoverStudio {
             self.source_synced = false;
             return;
         };
+        let mut synced = false;
         if let Some((width_pt, height_pt)) = source.representative_page_size() {
             self.settings.trim_width_mm = width_pt / crate::layout::PT_PER_MM;
             self.settings.trim_height_mm = height_pt / crate::layout::PT_PER_MM;
+            synced = true;
         }
         if !plan.sheets.is_empty() {
             self.settings.sheet_count = u32::try_from(plan.sheets.len()).unwrap_or(u32::MAX);
+            synced = true;
         }
         if plan.signatures > 0 {
             self.settings.signature_count = plan.signatures;
+            synced = true;
+        }
+        if !synced {
+            self.source_synced = false;
+            return;
         }
         self.source_synced = true;
         self.pending_status = Some(format!(
@@ -148,6 +156,11 @@ impl CoverStudio {
             &mut self.settings.trim_width_mm,
             &mut self.settings.trim_height_mm,
         );
+        // Swapping is a manual override. Keeping sync enabled would make the
+        // swapped values read-only and would silently revert on the next sync.
+        self.settings.sync_from_pdf = false;
+        self.source_synced = false;
+        self.pending_status = Some("Trim width/height swapped; PDF sync disabled.".to_string());
     }
 
     pub fn set_style(&mut self, style: CoverStyle) {
@@ -199,6 +212,13 @@ impl CoverStudio {
     }
 
     pub fn clear_art(&mut self, slot: ArtSlot) {
+        // Invalidate an in-flight load for this slot so it cannot repopulate
+        // the image after the user explicitly clears it. A load for the other
+        // slot should continue.
+        if self.loading_art == Some(slot) {
+            self.art_rx = None;
+            self.loading_art = None;
+        }
         match slot {
             ArtSlot::Front => {
                 self.artwork.front = None;
@@ -243,9 +263,20 @@ impl CoverStudio {
         format!("{stem}-{suffix}.{}", kind.extension())
     }
 
-    pub fn start_export(&mut self, kind: CoverExportKind, path: PathBuf, context: &egui::Context) {
+    pub fn start_export(
+        &mut self,
+        kind: CoverExportKind,
+        path: PathBuf,
+        source_path: Option<&Path>,
+        context: &egui::Context,
+    ) {
         if self.exporting {
             self.pending_status = Some("A cover export is already running.".to_string());
+            return;
+        }
+        if source_path.is_some_and(|source| paths_conflict(source, &path)) {
+            self.pending_error =
+                Some("Choose a cover export name different from the source PDF.".to_string());
             return;
         }
         let geometry = match self.geometry() {
@@ -288,12 +319,12 @@ impl CoverStudio {
             Some(Ok((slot, Ok(image)))) => {
                 self.art_rx = None;
                 self.loading_art = None;
-                let (width, height, rgba) = image.thumbnail_rgba(2048);
+                let (width, height, rgba) = image.preview();
                 let texture = context.load_texture(
                     slot.texture_name(),
                     egui::ColorImage::from_rgba_unmultiplied(
                         [width as usize, height as usize],
-                        &rgba,
+                        rgba,
                     ),
                     egui::TextureOptions::LINEAR,
                 );
@@ -405,6 +436,20 @@ mod tests {
         assert!((studio.settings.trim_height_mm - 600.0 / crate::layout::PT_PER_MM).abs() < 1e-9);
         assert_eq!(studio.settings.sheet_count, 4);
         assert_eq!(studio.settings.signature_count, 1);
+    }
+
+    #[test]
+    fn swapping_trim_disables_pdf_sync() {
+        let mut studio = CoverStudio::default();
+        studio.settings.trim_width_mm = 123.0;
+        studio.settings.trim_height_mm = 456.0;
+        studio.settings.sync_from_pdf = true;
+        studio.source_synced = true;
+        studio.swap_trim();
+        assert_eq!(studio.settings.trim_width_mm, 456.0);
+        assert_eq!(studio.settings.trim_height_mm, 123.0);
+        assert!(!studio.settings.sync_from_pdf);
+        assert!(!studio.source_synced);
     }
 
     #[test]

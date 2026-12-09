@@ -167,7 +167,8 @@ pub fn header(app: &mut FolioFoldApp, ui: &mut egui::Ui) {
             let cover_ready = cover_mode
                 && app.cover.geometry().is_ok()
                 && !app.cover.exporting
-                && app.cover.loading_art.is_none();
+                && app.cover.loading_art.is_none()
+                && !app.loading;
             let enabled = if cover_mode {
                 cover_ready
             } else {

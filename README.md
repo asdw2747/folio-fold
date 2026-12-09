@@ -161,7 +161,7 @@ cargo build --release
 The result is:
 
 ```text
-dist/FolioFold-1.2.0-x86_64.AppImage
+dist/FolioFold-1.2.1-x86_64.AppImage
 ```
 
 The AppImage bundles the executable, desktop entry, application icon, license, third-party notices, and license texts. It requires a Linux system with X11 or Wayland plus OpenGL, and the glibc version of the build host.
@@ -253,6 +253,7 @@ The test suite covers:
 - CropBox offsets, UserUnit scaling, mixed page sizes, and inherited page-tree attributes
 - placement matrices for upright and 180° page content
 - end-to-end synthetic PDF imposition through `lopdf`, verifying valid output structure, exact output page counts, Form XObject preservation, image XObject preservation, page-label coverage, source-change warnings, cancellation, and separate front/back files
+- source/front/back path collision rejection before any output is written
 - cover spine math for 20 lb short-grain, 24 lb, 28 lb, and custom calipers, including sewing swell
 - softcover full-wrap dimensions, dual crease placement, and bleed/no-bleed variants
 - hardcover board, spine-strip, hinge, squares, turn-in, and full-cloth dimensions
@@ -261,6 +262,8 @@ The test suite covers:
 - print PDF page dimensions and embedded raster dimensions
 - 300 DPI PNG pixel dimensions and `pHYs` = `11811` px/m
 - JPEG XL decoding through `jxl-oxide`, including a committed `.jxl` fixture; PNG/JPEG/WebP share the same `image` decode path
+- JPEG EXIF orientation, oversized/empty image rejection, and cover-art limits
+- compact template margins and small-margin output generation
 
 ## Notes and limitations
 
@@ -273,7 +276,7 @@ The test suite covers:
 - Quarto and Octavo treat each physical sheet as an independent 8- or 16-page section. Multiple sections are not nested into a larger signature.
 - `100% exact` can overflow a slot intentionally; FolioFold displays a warning in the layout panel and export report. Choose **Fit to slot** for a guaranteed fit.
 - If the source PDF changes after loading, FolioFold warns in the export report. Reload it to refresh the preview.
-- Export output is written through a temporary file and atomically replaced on success. Cancelling stops between sheet sides and does not leave a partially written file.
+- Export output is written through a temporary file and atomically replaced on success. Cancelling stops between completed output files; completed files are kept and no partially written file is left behind.
 - Cover artwork is decoded to RGB for printing. Embedded ICC profiles and JPEG XL colour management are not applied; check critical colour proofs against the target printer.
 - The Gesso Paint Panel is a placement guide only. It appears on the blueprint and cutting template, never in the print-ready artwork.
 - Cover print PDFs use an RGB colour space. Convert to CMYK in the printer or RIP if required.

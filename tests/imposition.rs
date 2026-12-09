@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fs;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -444,6 +445,25 @@ fn separate_front_and_back_exports_are_written() {
     let (_, _, back_forms, back_labels) = inspect_output(backs);
     assert_eq!(front_forms + back_forms, 8);
     assert_eq!(front_labels.len() + back_labels.len(), 8);
+}
+
+#[test]
+fn separate_front_back_cannot_overwrite_the_source_pdf() {
+    let temp = TempDir::new().unwrap();
+    let source = temp.path().join("book-fronts.pdf");
+    let output = temp.path().join("book.pdf");
+    make_source_pdf(&source, 8, None);
+    let before = fs::read(&source).expect("read source before export");
+
+    let error = export_imposed_pdf(
+        &source,
+        &output,
+        &export_settings(BindingMode::Booklet, 4, DuplexFlip::ShortEdge, true),
+    )
+    .expect_err("fronts path collides with the source");
+    assert!(format!("{error:#}").contains("overwrite the source PDF"));
+    assert_eq!(fs::read(&source).expect("read source after export"), before);
+    assert!(!output.exists());
 }
 
 #[test]

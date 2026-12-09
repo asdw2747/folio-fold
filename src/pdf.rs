@@ -207,6 +207,50 @@ pub struct ExportReport {
     pub warnings: Vec<String>,
 }
 
+/// Paths for the optional `<stem>-fronts.pdf` and `<stem>-backs.pdf` outputs.
+pub fn side_file_paths(output_path: &Path) -> (PathBuf, PathBuf) {
+    let parent = output_path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = output_path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_string())
+        .unwrap_or_else(|| "folio-fold".to_string());
+    (
+        parent.join(format!("{stem}-fronts.pdf")),
+        parent.join(format!("{stem}-backs.pdf")),
+    )
+}
+
+/// Compare two paths as filesystem locations rather than plain strings.
+///
+/// Existing paths are canonicalized so relative paths and symlinks compare
+/// correctly. Windows path comparison is case-insensitive.
+pub fn paths_conflict(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(canonical_a), Ok(canonical_b)) = (fs::canonicalize(a), fs::canonicalize(b)) {
+        #[cfg(windows)]
+        {
+            return canonical_a
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&canonical_b.to_string_lossy());
+        }
+        #[cfg(not(windows))]
+        {
+            return canonical_a == canonical_b;
+        }
+    }
+    #[cfg(windows)]
+    {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SignatureFileSpec {
     pub signature: u32,
@@ -370,8 +414,21 @@ pub fn export_imposed_pdf_with_cancel(
     cancel: Arc<AtomicBool>,
 ) -> Result<ExportReport> {
     let started = Instant::now();
-    if source_path == output_path {
+    if paths_conflict(source_path, output_path) {
         bail!("The output path must be different from the source PDF.");
+    }
+    let side_paths = settings
+        .separate_front_back
+        .then(|| side_file_paths(output_path));
+    if let Some((fronts, backs)) = &side_paths {
+        if paths_conflict(source_path, fronts) || paths_conflict(source_path, backs) {
+            bail!(
+                "The separate front/back outputs would overwrite the source PDF ({} or {}). \
+                 Choose a different output name.",
+                fronts.display(),
+                backs.display()
+            );
+        }
     }
     if cancel.load(Ordering::Relaxed) {
         bail!("Export cancelled.");
@@ -412,14 +469,7 @@ pub fn export_imposed_pdf_with_cancel(
     let bytes = save_document(combined.document, output_path)
         .with_context(|| format!("Could not write {}", output_path.display()))?;
 
-    let (fronts_path, backs_path) = if settings.separate_front_back {
-        let parent = output_path.parent().unwrap_or_else(|| Path::new("."));
-        let stem = output_path
-            .file_stem()
-            .map(|stem| stem.to_string_lossy().to_string())
-            .unwrap_or_else(|| "folio-fold".to_string());
-        let fronts = parent.join(format!("{stem}-fronts.pdf"));
-        let backs = parent.join(format!("{stem}-backs.pdf"));
+    let (fronts_path, backs_path) = if let Some((fronts, backs)) = side_paths {
         if cancel.load(Ordering::Relaxed) {
             bail!("Export cancelled.");
         }
@@ -567,7 +617,10 @@ pub fn export_signature_pdfs_with_cancel(
     if specs.is_empty() {
         bail!("There are no signatures to export.");
     }
-    if specs.iter().any(|spec| spec.path == source_path) {
+    if specs
+        .iter()
+        .any(|spec| paths_conflict(&spec.path, source_path))
+    {
         bail!("The signature output folder would overwrite the source PDF.");
     }
     let existing = existing_signature_files(&specs);

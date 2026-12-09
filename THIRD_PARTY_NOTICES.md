@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-**FolioFold 1.2.0** is released under the MIT License, copyright © 2026 Prisma Chill. See [`LICENSE`](LICENSE).
+**FolioFold 1.2.1** is released under the MIT License, copyright © 2026 Prisma Chill. See [`LICENSE`](LICENSE).
 
 FolioFold is a native Rust desktop application. It statically links the Rust crates listed below and bundles the default egui font set, the Ubuntu Light spine-title face, plus the FolioFold application icon in the application binary. It does not invoke external PDF, image, or font tools; PDF parsing, page embedding, imposition, cover geometry, artwork decoding (including JPEG XL through `jxl-oxide`), spine typography (`ab_glyph`), and PDF/PNG writing are performed in-process.
 
@@ -216,7 +216,7 @@ This table was generated from the resolved dependency graph in `Cargo.lock` (352
 | `petgraph` | 0.8.3 | MIT OR Apache-2.0 |  |
 | `pin-project` | 1.1.13 | Apache-2.0 OR MIT |  |
 | `pin-project-internal` | 1.1.13 | Apache-2.0 OR MIT |  |
-| `pin-project-lite` | 0.2.17 | Apache-2.0 OR MIT |  |
+| `pin-project-lite` | 0.2.19 | Apache-2.0 OR MIT |  |
 | `pkg-config` | 0.3.34 | MIT OR Apache-2.0 |  |
 | `plain` | 0.2.3 | MIT/Apache-2.0 |  |
 | `png` | 0.18.1 | MIT OR Apache-2.0 | yes |
@@ -256,9 +256,9 @@ This table was generated from the resolved dependency graph in `Cargo.lock` (352
 | `self_cell` | 1.3.0 | Apache-2.0 OR GPL-2.0-only |  |
 | `semver` | 1.0.28 | MIT OR Apache-2.0 |  |
 | `send_wrapper` | 0.6.0 | MIT/Apache-2.0 |  |
-| `serde` | 1.0.229 | MIT OR Apache-2.0 |  |
-| `serde_core` | 1.0.229 | MIT OR Apache-2.0 |  |
-| `serde_derive` | 1.0.229 | MIT OR Apache-2.0 |  |
+| `serde` | 1.0.230 | MIT OR Apache-2.0 |  |
+| `serde_core` | 1.0.230 | MIT OR Apache-2.0 |  |
+| `serde_derive` | 1.0.230 | MIT OR Apache-2.0 |  |
 | `serde_spanned` | 1.1.3 | MIT OR Apache-2.0 |  |
 | `sha2` | 0.11.1 | MIT OR Apache-2.0 |  |
 | `shlex` | 2.0.1 | MIT OR Apache-2.0 |  |

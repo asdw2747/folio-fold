@@ -12,7 +12,8 @@ use crate::impose::{build_plan, BindingMode, DuplexFlip, ImpositionPlan, Side};
 use crate::layout::{LayoutSettings, Orientation, PaperPreset, ScaleMode, Unit};
 use crate::pdf::{
     existing_signature_files, export_imposed_pdf_with_cancel, export_signature_pdfs_with_cancel,
-    signature_file_specs, ExportReport, SignatureExportReport, SourceInfo,
+    paths_conflict, side_file_paths, signature_file_specs, ExportReport, SignatureExportReport,
+    SourceInfo,
 };
 use crate::theme;
 
@@ -404,7 +405,7 @@ impl FolioFoldApp {
         } else {
             path
         };
-        if path == source.path {
+        if paths_conflict(&path, &source.path) {
             show_error_dialog(
                 "FolioFold — Export",
                 "Choose an output name different from the source PDF.",
@@ -527,6 +528,48 @@ impl FolioFoldApp {
         let Some(source) = self.source.clone() else {
             return;
         };
+        if paths_conflict(&source.path, &path) {
+            show_error_dialog(
+                "FolioFold — Export",
+                "Choose an output name different from the source PDF.",
+            );
+            return;
+        }
+        if self.settings.separate_front_back {
+            let (fronts, backs) = side_file_paths(&path);
+            if paths_conflict(&source.path, &fronts) || paths_conflict(&source.path, &backs) {
+                show_error_dialog(
+                    "FolioFold — Front/Back Export",
+                    &format!(
+                        "The generated front/back files would overwrite the source PDF:\n\n{}\n{}\n\nChoose a different output name.",
+                        fronts.display(),
+                        backs.display()
+                    ),
+                );
+                return;
+            }
+            let existing = [&fronts, &backs]
+                .into_iter()
+                .filter(|side| side.exists())
+                .map(|side| side.display().to_string())
+                .collect::<Vec<_>>();
+            if !existing.is_empty() {
+                let confirmed = rfd::MessageDialog::new()
+                    .set_level(rfd::MessageLevel::Warning)
+                    .set_title("FolioFold — Existing Front/Back PDFs")
+                    .set_description(format!(
+                        "These side files already exist and will be replaced:\n\n{}\n\nContinue?",
+                        existing.join("\n")
+                    ))
+                    .set_buttons(rfd::MessageButtons::YesNo)
+                    .show()
+                    == rfd::MessageDialogResult::Yes;
+                if !confirmed {
+                    self.set_status("Export cancelled; existing front/back files were kept.");
+                    return;
+                }
+            }
+        }
         let export_settings = crate::pdf::ExportSettings {
             mode: self.settings.mode,
             signature_pages: self.settings.signature_pages,
@@ -648,8 +691,10 @@ impl FolioFoldApp {
                 self.export_rx = None;
                 self.exporting = false;
                 if error.contains("Export cancelled") {
-                    self.set_status("Export cancelled. No partially written output file was kept.");
-                    self.push_log("Export cancelled.");
+                    self.set_status(
+                        "Export cancelled. Any completed output files were kept; no partial file was written.",
+                    );
+                    self.push_log("Export cancelled; completed outputs were kept.");
                 } else {
                     self.set_status(format!("Export failed: {error}"));
                     self.push_log(format!("Export failed: {error}"));

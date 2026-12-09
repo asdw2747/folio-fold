@@ -7,11 +7,16 @@ use std::sync::Arc;
 
 use ab_glyph::{point, Font, FontRef, PxScale, ScaleFont};
 use anyhow::{bail, Context, Result};
-use image::{DynamicImage, ImageReader};
+use image::metadata::Orientation;
+use image::{DynamicImage, ImageDecoder, ImageReader};
 
 use crate::cover_calc::{CoverGeometry, CoverStyle, RectMm};
 
 const MAX_IMAGE_PIXELS: u64 = 80_000_000;
+const MAX_IMAGE_DIMENSION: u32 = 32_768;
+const MAX_IMAGE_ALLOC: u64 = 512 * 1024 * 1024;
+const MAX_IMAGE_FILE_BYTES: u64 = 256 * 1024 * 1024;
+const PREVIEW_DIMENSION: u32 = 2048;
 const MAX_RASTER_PIXELS: u64 = 160_000_000;
 
 #[derive(Clone)]
@@ -20,27 +25,90 @@ pub struct DecodedImage {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+    pub preview_width: u32,
+    pub preview_height: u32,
+    pub preview_rgba: Vec<u8>,
 }
 
 impl DecodedImage {
-    pub fn thumbnail_rgba(&self, max_dimension: u32) -> (u32, u32, Vec<u8>) {
-        let longest = self.width.max(self.height);
-        if longest <= max_dimension {
-            return (self.width, self.height, self.rgba.clone());
-        }
-        let scale = f64::from(max_dimension) / f64::from(longest);
-        let width = (f64::from(self.width) * scale).round().max(1.0) as u32;
-        let height = (f64::from(self.height) * scale).round().max(1.0) as u32;
-        let source = image::RgbaImage::from_raw(self.width, self.height, self.rgba.clone())
-            .unwrap_or_else(|| image::RgbaImage::new(1, 1));
-        let resized = image::imageops::resize(
-            &source,
+    pub fn new(path: PathBuf, width: u32, height: u32, rgba: Vec<u8>) -> Self {
+        let (preview_width, preview_height, preview_rgba) =
+            make_preview_rgba(width, height, &rgba, PREVIEW_DIMENSION);
+        Self {
+            path,
             width,
             height,
-            image::imageops::FilterType::Triangle,
-        );
-        (width, height, resized.into_raw())
+            rgba,
+            preview_width,
+            preview_height,
+            preview_rgba,
+        }
     }
+
+    pub fn preview(&self) -> (u32, u32, &[u8]) {
+        (self.preview_width, self.preview_height, &self.preview_rgba)
+    }
+
+    pub fn thumbnail_rgba(&self, max_dimension: u32) -> (u32, u32, Vec<u8>) {
+        make_preview_rgba(self.width, self.height, &self.rgba, max_dimension)
+    }
+}
+
+fn make_preview_rgba(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    max_dimension: u32,
+) -> (u32, u32, Vec<u8>) {
+    let longest = width.max(height);
+    if longest <= max_dimension {
+        return (width, height, rgba.to_vec());
+    }
+    let scale = f64::from(max_dimension) / f64::from(longest);
+    let preview_width = (f64::from(width) * scale).round().max(1.0) as u32;
+    let preview_height = (f64::from(height) * scale).round().max(1.0) as u32;
+    let source = image::RgbaImage::from_raw(width, height, rgba.to_vec())
+        .unwrap_or_else(|| image::RgbaImage::new(1, 1));
+    let resized = image::imageops::resize(
+        &source,
+        preview_width,
+        preview_height,
+        image::imageops::FilterType::Triangle,
+    );
+    (preview_width, preview_height, resized.into_raw())
+}
+
+fn image_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
+    limits.max_alloc = Some(MAX_IMAGE_ALLOC);
+    limits
+}
+
+fn validate_image_dimensions(width: u32, height: u32, path: &Path) -> Result<()> {
+    if width == 0 || height == 0 {
+        bail!("{} decoded to an empty image.", path.display());
+    }
+    if width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION {
+        bail!(
+            "{} is {} × {} pixels; cover artwork dimensions are limited to {} pixels per side.",
+            path.display(),
+            width,
+            height,
+            MAX_IMAGE_DIMENSION
+        );
+    }
+    if u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
+        bail!(
+            "{} is {} × {} pixels; cover artwork is limited to {} megapixels.",
+            path.display(),
+            width,
+            height,
+            MAX_IMAGE_PIXELS / 1_000_000
+        );
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -145,6 +213,16 @@ impl RasterImage {
 }
 
 pub fn load_cover_image(path: &Path) -> Result<Arc<DecodedImage>> {
+    let metadata = fs::metadata(path)
+        .with_context(|| format!("Could not inspect cover image {}", path.display()))?;
+    if metadata.len() > MAX_IMAGE_FILE_BYTES {
+        bail!(
+            "{} is {:.1} MiB; cover artwork files are limited to {} MiB.",
+            path.display(),
+            metadata.len() as f64 / (1024.0 * 1024.0),
+            MAX_IMAGE_FILE_BYTES / (1024 * 1024)
+        );
+    }
     let bytes =
         fs::read(path).with_context(|| format!("Could not read cover image {}", path.display()))?;
     let extension = path
@@ -153,38 +231,43 @@ pub fn load_cover_image(path: &Path) -> Result<Arc<DecodedImage>> {
         .unwrap_or_default()
         .to_ascii_lowercase();
     let decoded: DynamicImage = if extension == "jxl" {
-        let decoder = jxl_oxide::integration::JxlDecoder::new(Cursor::new(bytes))
+        let mut decoder = jxl_oxide::integration::JxlDecoder::new(Cursor::new(bytes))
             .with_context(|| format!("Could not decode JPEG XL image {}", path.display()))?;
-        DynamicImage::from_decoder(decoder)
-            .with_context(|| format!("Could not decode JPEG XL image {}", path.display()))?
+        decoder
+            .set_limits(image_limits())
+            .with_context(|| format!("JPEG XL limits rejected {}", path.display()))?;
+        let (width, height) = decoder.dimensions();
+        validate_image_dimensions(width, height, path)?;
+        let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+        let mut decoded = DynamicImage::from_decoder(decoder)
+            .with_context(|| format!("Could not decode JPEG XL image {}", path.display()))?;
+        decoded.apply_orientation(orientation);
+        decoded
     } else {
-        let reader = ImageReader::new(Cursor::new(bytes))
+        let mut reader = ImageReader::new(Cursor::new(bytes))
             .with_guessed_format()
             .with_context(|| format!("Could not inspect image {}", path.display()))?;
-        reader
-            .decode()
-            .with_context(|| format!("Could not decode image {}", path.display()))?
+        reader.limits(image_limits());
+        let mut decoder = reader
+            .into_decoder()
+            .with_context(|| format!("Could not decode image {}", path.display()))?;
+        let (width, height) = decoder.dimensions();
+        validate_image_dimensions(width, height, path)?;
+        let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+        let mut decoded = DynamicImage::from_decoder(decoder)
+            .with_context(|| format!("Could not decode image {}", path.display()))?;
+        decoded.apply_orientation(orientation);
+        decoded
     };
     let rgba = decoded.to_rgba8();
     let (width, height) = rgba.dimensions();
-    if width == 0 || height == 0 {
-        bail!("{} decoded to an empty image.", path.display());
-    }
-    if u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
-        bail!(
-            "{} is {} × {} pixels; cover artwork is limited to {} megapixels.",
-            path.display(),
-            width,
-            height,
-            MAX_IMAGE_PIXELS / 1_000_000
-        );
-    }
-    Ok(Arc::new(DecodedImage {
-        path: path.to_path_buf(),
+    validate_image_dimensions(width, height, path)?;
+    Ok(Arc::new(DecodedImage::new(
+        path.to_path_buf(),
         width,
         height,
-        rgba: rgba.into_raw(),
-    }))
+        rgba.into_raw(),
+    )))
 }
 
 pub fn render_cover_raster(
@@ -465,13 +548,18 @@ mod tests {
     }
 
     #[test]
+    fn image_dimension_guard_rejects_empty_and_oversized_art() {
+        let path = PathBuf::from("art.png");
+        assert!(validate_image_dimensions(0, 10, &path).is_err());
+        assert!(validate_image_dimensions(10, 0, &path).is_err());
+        assert!(validate_image_dimensions(100_000, 10, &path).is_err());
+        assert!(validate_image_dimensions(100_000, 100_000, &path).is_err());
+        assert!(validate_image_dimensions(1000, 1000, &path).is_ok());
+    }
+
+    #[test]
     fn decoded_image_thumbnail_preserves_aspect() {
-        let image = DecodedImage {
-            path: PathBuf::from("test.png"),
-            width: 40,
-            height: 20,
-            rgba: vec![255; 40 * 20 * 4],
-        };
+        let image = DecodedImage::new(PathBuf::from("test.png"), 40, 20, vec![255; 40 * 20 * 4]);
         let (width, height, rgba) = image.thumbnail_rgba(10);
         assert_eq!((width, height), (10, 5));
         assert_eq!(rgba.len(), 10 * 5 * 4);
@@ -497,12 +585,12 @@ mod tests {
     #[test]
     fn solid_front_image_is_composited_in_the_front_panel() {
         let geometry = geometry();
-        let front = Arc::new(DecodedImage {
-            path: PathBuf::from("front.png"),
-            width: 1,
-            height: 1,
-            rgba: vec![255, 0, 0, 255],
-        });
+        let front = Arc::new(DecodedImage::new(
+            PathBuf::from("front.png"),
+            1,
+            1,
+            vec![255, 0, 0, 255],
+        ));
         let artwork = CoverArtwork {
             front: Some(front),
             background: [255, 255, 255],
@@ -537,6 +625,31 @@ mod tests {
         let y1 = ((panel.y + panel.height) / 25.4 * 150.0).round() as u32;
         let dark = (y0..y1).any(|y| (x0..x1).any(|x| raster.pixel(x, y) != [255, 255, 255]));
         assert!(dark, "spine title should draw within the spine panel");
+    }
+
+    #[test]
+    fn jpeg_exif_orientation_is_applied() {
+        use image::ImageEncoder;
+
+        let mut bytes = Vec::new();
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 90);
+        // Minimal big-endian TIFF/Exif block with Orientation = 6 (rotate 90°).
+        let exif = vec![
+            0x4d, 0x4d, 0x00, 0x2a, 0x00, 0x00, 0x00, 0x08, // TIFF header
+            0x00, 0x01, // one IFD entry
+            0x01, 0x12, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, // next IFD
+        ];
+        encoder.set_exif_metadata(exif).expect("set EXIF");
+        let pixels = vec![180u8; 7 * 9 * 3];
+        encoder
+            .write_image(&pixels, 7, 9, image::ExtendedColorType::Rgb8)
+            .expect("encode JPEG");
+        let path = std::env::temp_dir().join("folio-cover-oriented.jpg");
+        std::fs::write(&path, bytes).expect("write JPEG");
+        let image = load_cover_image(&path).expect("decode oriented JPEG");
+        assert_eq!((image.width, image.height), (9, 7));
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
