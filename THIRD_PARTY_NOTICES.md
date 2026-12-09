@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-**FolioFold 1.2.1** is released under the MIT License, copyright © 2026 Prisma Chill. See [`LICENSE`](LICENSE).
+**FolioFold 1.2.2** is released under the MIT License, copyright © 2026 Prisma Chill. See [`LICENSE`](LICENSE).
 
 FolioFold is a native Rust desktop application. It statically links the Rust crates listed below and bundles the default egui font set, the Ubuntu Light spine-title face, plus the FolioFold application icon in the application binary. It does not invoke external PDF, image, or font tools; PDF parsing, page embedding, imposition, cover geometry, artwork decoding (including JPEG XL through `jxl-oxide`), spine typography (`ab_glyph`), and PDF/PNG writing are performed in-process.
 

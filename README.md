@@ -161,7 +161,7 @@ cargo build --release
 The result is:
 
 ```text
-dist/FolioFold-1.2.1-x86_64.AppImage
+dist/FolioFold-1.2.2-x86_64.AppImage
 ```
 
 The AppImage bundles the executable, desktop entry, application icon, license, third-party notices, and license texts. It requires a Linux system with X11 or Wayland plus OpenGL, and the glibc version of the build host.
@@ -264,6 +264,7 @@ The test suite covers:
 - JPEG XL decoding through `jxl-oxide`, including a committed `.jxl` fixture; PNG/JPEG/WebP share the same `image` decode path
 - JPEG EXIF orientation, oversized/empty image rejection, and cover-art limits
 - compact template margins and small-margin output generation
+- cover blueprint panel-label sizing, spine-label rotation threshold, and dark-stock ink fallback
 
 ## Notes and limitations
 

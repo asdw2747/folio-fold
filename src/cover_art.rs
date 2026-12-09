@@ -24,7 +24,7 @@ pub struct DecodedImage {
     pub path: PathBuf,
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8>,
+    pub rgba: image::RgbaImage,
     pub preview_width: u32,
     pub preview_height: u32,
     pub preview_rgba: Vec<u8>,
@@ -32,13 +32,15 @@ pub struct DecodedImage {
 
 impl DecodedImage {
     pub fn new(path: PathBuf, width: u32, height: u32, rgba: Vec<u8>) -> Self {
+        let source = image::RgbaImage::from_raw(width, height, rgba)
+            .unwrap_or_else(|| image::RgbaImage::new(width.max(1), height.max(1)));
         let (preview_width, preview_height, preview_rgba) =
-            make_preview_rgba(width, height, &rgba, PREVIEW_DIMENSION);
+            make_preview_rgba(&source, PREVIEW_DIMENSION);
         Self {
             path,
-            width,
-            height,
-            rgba,
+            width: source.width(),
+            height: source.height(),
+            rgba: source,
             preview_width,
             preview_height,
             preview_rgba,
@@ -50,27 +52,20 @@ impl DecodedImage {
     }
 
     pub fn thumbnail_rgba(&self, max_dimension: u32) -> (u32, u32, Vec<u8>) {
-        make_preview_rgba(self.width, self.height, &self.rgba, max_dimension)
+        make_preview_rgba(&self.rgba, max_dimension)
     }
 }
 
-fn make_preview_rgba(
-    width: u32,
-    height: u32,
-    rgba: &[u8],
-    max_dimension: u32,
-) -> (u32, u32, Vec<u8>) {
-    let longest = width.max(height);
+fn make_preview_rgba(source: &image::RgbaImage, max_dimension: u32) -> (u32, u32, Vec<u8>) {
+    let longest = source.width().max(source.height());
     if longest <= max_dimension {
-        return (width, height, rgba.to_vec());
+        return (source.width(), source.height(), source.as_raw().clone());
     }
     let scale = f64::from(max_dimension) / f64::from(longest);
-    let preview_width = (f64::from(width) * scale).round().max(1.0) as u32;
-    let preview_height = (f64::from(height) * scale).round().max(1.0) as u32;
-    let source = image::RgbaImage::from_raw(width, height, rgba.to_vec())
-        .unwrap_or_else(|| image::RgbaImage::new(1, 1));
+    let preview_width = (f64::from(source.width()) * scale).round().max(1.0) as u32;
+    let preview_height = (f64::from(source.height()) * scale).round().max(1.0) as u32;
     let resized = image::imageops::resize(
-        &source,
+        source,
         preview_width,
         preview_height,
         image::imageops::FilterType::Triangle,
@@ -363,6 +358,7 @@ fn draw_image_cover(
     let draw_height = image_height * scale;
     let offset_x = (draw_width - target_width) * 0.5;
     let offset_y = (draw_height - target_height) * 0.5;
+    let source_pixels = image.rgba.as_raw();
 
     for y in y0..y1 {
         let source_y = ((f64::from(y - y0) + offset_y) / scale)
@@ -373,13 +369,13 @@ fn draw_image_cover(
                 .floor()
                 .clamp(0.0, image_width - 1.0) as u32;
             let source_index = ((source_y as usize * image.width as usize) + source_x as usize) * 4;
-            let alpha = f64::from(image.rgba[source_index + 3]) / 255.0;
+            let alpha = f64::from(source_pixels[source_index + 3]) / 255.0;
             if alpha <= 0.0 {
                 continue;
             }
             let destination_index = ((y as usize * destination_width as usize) + x as usize) * 3;
             for channel in 0..3 {
-                let source = f64::from(image.rgba[source_index + channel]);
+                let source = f64::from(source_pixels[source_index + channel]);
                 let existing = f64::from(destination[destination_index + channel]);
                 destination[destination_index + channel] =
                     (source * alpha + existing * (1.0 - alpha)).round() as u8;
@@ -677,9 +673,9 @@ mod tests {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny.jxl");
         let image = load_cover_image(&path).expect("decode JXL fixture");
         assert_eq!((image.width, image.height), (16, 12));
-        assert_eq!(image.rgba.len(), 16 * 12 * 4);
+        assert_eq!(image.rgba.as_raw().len(), 16 * 12 * 4);
         assert!(
-            image.rgba[0] > 150,
+            image.rgba.as_raw()[0] > 150,
             "red fixture should decode to red pixels"
         );
     }

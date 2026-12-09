@@ -17,6 +17,46 @@ use crate::theme;
 
 use super::{badge, card, section_title, selectable_chip};
 
+const PANEL_LABEL_INK: Color32 = Color32::from_rgba_unmultiplied_const(45, 55, 72, 180);
+const PANEL_LABEL_INK_LIGHT: Color32 = Color32::from_rgba_unmultiplied_const(241, 245, 249, 190);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpineLabelMode {
+    Horizontal,
+    Rotated,
+    Hidden,
+}
+
+fn panel_label_size(panel_width: f32) -> f32 {
+    (panel_width * 0.085).clamp(13.0, 26.0)
+}
+
+fn panel_label_ink(style: CoverStyle, background: [u8; 3]) -> Color32 {
+    if style == CoverStyle::Hardcover {
+        let luminance = 0.2126 * f32::from(background[0])
+            + 0.7152 * f32::from(background[1])
+            + 0.0722 * f32::from(background[2]);
+        if luminance < 150.0 {
+            return PANEL_LABEL_INK_LIGHT;
+        }
+    }
+    PANEL_LABEL_INK
+}
+
+fn panel_dimension_label(width_mm: f64, height_mm: f64) -> String {
+    format!("{width_mm:.1} × {height_mm:.1} mm")
+}
+
+fn spine_label_mode(rendered_width: f32) -> SpineLabelMode {
+    if rendered_width < 4.0 {
+        SpineLabelMode::Hidden
+    } else if rendered_width < 36.0 {
+        SpineLabelMode::Rotated
+    } else {
+        SpineLabelMode::Horizontal
+    }
+}
+
 pub fn left_panel(app: &mut FolioFoldApp, ui: &mut Ui) {
     ScrollArea::vertical()
         .auto_shrink([false, false])
@@ -1039,11 +1079,12 @@ pub fn canvas(app: &mut FolioFoldApp, ui: &mut Ui) {
         StrokeKind::Inside,
     );
 
-    let stock_ink = contrast_ink(stock_color);
+    let label_ink = panel_label_ink(geometry.style, app.cover.artwork.background);
     draw_panel_tints(&painter, &geometry, &view, stock_color);
     draw_art(app, &painter, &geometry, &view, ArtSlot::Back, true);
     draw_art(app, &painter, &geometry, &view, ArtSlot::Front, false);
-    draw_guides(&painter, &geometry, &view, stock_ink);
+    draw_guides(&painter, &geometry, &view);
+    draw_panel_labels(app, &painter, &geometry, &view, label_ink);
     draw_spine_text_preview(app, &painter, &geometry, &view);
     if app.cover.show_callouts {
         draw_dimensions(&painter, &geometry, &view, &paper);
@@ -1232,12 +1273,7 @@ fn draw_art(
     }
 }
 
-fn draw_guides(
-    painter: &egui::Painter,
-    geometry: &CoverGeometry,
-    view: &CoverView,
-    stock_ink: Color32,
-) {
+fn draw_guides(painter: &egui::Painter, geometry: &CoverGeometry, view: &CoverView) {
     let full = view.rect(geometry.full_rect());
     painter.rect_stroke(
         full,
@@ -1259,29 +1295,6 @@ fn draw_guides(
             }
             for line in &geometry.score_lines {
                 draw_line_mm(painter, view, line, theme::FOLD_MARK, 4.0, 3.0, 1.4);
-            }
-            draw_label(
-                painter,
-                view.rect(geometry.back_panel).center(),
-                "BACK",
-                theme::PAPER_INK_FAINT,
-                9.0,
-            );
-            draw_label(
-                painter,
-                view.rect(geometry.front_panel).center(),
-                "FRONT",
-                theme::PAPER_INK_FAINT,
-                9.0,
-            );
-            if view.rect(geometry.spine_panel).width() > 24.0 {
-                draw_label(
-                    painter,
-                    view.rect(geometry.spine_panel).center(),
-                    "SPINE",
-                    theme::PAPER_INK_FAINT,
-                    7.0,
-                );
             }
         }
         CoverStyle::Hardcover => {
@@ -1309,29 +1322,133 @@ fn draw_guides(
                 dashed_rect(painter, rect, theme::VIOLET, 4.0, 3.0);
                 draw_label(painter, rect.center(), "GESSO PANEL", theme::VIOLET, 8.0);
             }
-            draw_label(
-                painter,
-                view.rect(geometry.back_panel).center(),
-                "BACK BOARD",
-                stock_ink,
-                8.0,
+        }
+    }
+}
+
+fn draw_panel_labels(
+    app: &FolioFoldApp,
+    painter: &egui::Painter,
+    geometry: &CoverGeometry,
+    view: &CoverView,
+    ink: Color32,
+) {
+    let back_rect = view.rect(geometry.back_panel);
+    let front_rect = view.rect(geometry.front_panel);
+    if app.cover.image(ArtSlot::Back).is_none() {
+        draw_panel_label(
+            painter,
+            back_rect,
+            "BACK",
+            Some((geometry.back_panel.width, geometry.back_panel.height)),
+            ink,
+        );
+    }
+    if app.cover.image(ArtSlot::Front).is_none() {
+        draw_panel_label(
+            painter,
+            front_rect,
+            "FRONT",
+            Some((geometry.front_panel.width, geometry.front_panel.height)),
+            ink,
+        );
+    }
+    draw_spine_placeholder(app, painter, geometry, view, ink);
+}
+
+fn draw_panel_label(
+    painter: &egui::Painter,
+    rect: Rect,
+    label: &str,
+    dimensions: Option<(f64, f64)>,
+    ink: Color32,
+) {
+    let label_size = panel_label_size(rect.width());
+    let center = rect.center();
+    let clipped = painter.with_clip_rect(rect.shrink(1.0));
+    if let Some((width_mm, height_mm)) = dimensions {
+        let subtitle_text = panel_dimension_label(width_mm, height_mm);
+        let mut subtitle_size = (label_size * 0.42).clamp(8.0, 11.0);
+        let subtitle = clipped.layout_no_wrap(
+            subtitle_text.clone(),
+            FontId::proportional(subtitle_size),
+            ink,
+        );
+        let max_width = rect.width() * 0.90;
+        if subtitle.size().x > max_width {
+            subtitle_size = (subtitle_size * max_width / subtitle.size().x).max(6.0);
+            let fitted = clipped.layout_no_wrap(
+                subtitle_text.clone(),
+                FontId::proportional(subtitle_size),
+                ink,
             );
-            draw_label(
-                painter,
-                view.rect(geometry.front_panel).center(),
-                "FRONT BOARD",
-                stock_ink,
-                8.0,
-            );
-            if view.rect(geometry.spine_panel).width() > 22.0 {
-                draw_label(
-                    painter,
-                    view.rect(geometry.spine_panel).center(),
-                    "SPINE",
-                    stock_ink,
-                    7.0,
-                );
+            if fitted.size().x > rect.width() * 0.95 {
+                return;
             }
+        }
+        draw_label(
+            &clipped,
+            center + Vec2::new(0.0, label_size * 0.55),
+            &subtitle_text,
+            ink,
+            subtitle_size,
+        );
+        draw_label(
+            &clipped,
+            center - Vec2::new(0.0, subtitle_size * 0.8),
+            label,
+            ink,
+            label_size,
+        );
+    } else {
+        draw_label(&clipped, center, label, ink, label_size);
+    }
+}
+
+fn draw_spine_placeholder(
+    app: &FolioFoldApp,
+    painter: &egui::Painter,
+    geometry: &CoverGeometry,
+    view: &CoverView,
+    ink: Color32,
+) {
+    if !app.cover.artwork.spine_text.text.trim().is_empty() {
+        return;
+    }
+    let rect = view.rect(geometry.spine_panel);
+    match spine_label_mode(rect.width()) {
+        SpineLabelMode::Hidden => {}
+        SpineLabelMode::Horizontal => {
+            let mut size = (rect.width() * 0.28).clamp(9.0, 16.0);
+            let max_width = rect.width() * 0.85;
+            let mut galley =
+                painter.layout_no_wrap("SPINE".to_string(), FontId::proportional(size), ink);
+            if galley.size().x > max_width {
+                size = (size * max_width / galley.size().x).max(6.0);
+                galley =
+                    painter.layout_no_wrap("SPINE".to_string(), FontId::proportional(size), ink);
+            }
+            if size < 6.0 || galley.size().x > rect.width() * 0.95 {
+                return;
+            }
+            painter.galley(rect.center() - galley.size() * 0.5, galley, ink);
+        }
+        SpineLabelMode::Rotated => {
+            let mut size = (rect.width() * 0.65).clamp(5.0, 12.0);
+            let max_width = rect.width() * 0.85;
+            let mut galley =
+                painter.layout_no_wrap("SPINE".to_string(), FontId::proportional(size), ink);
+            if galley.size().y > max_width {
+                size = (size * max_width / galley.size().y).max(4.0);
+                galley =
+                    painter.layout_no_wrap("SPINE".to_string(), FontId::proportional(size), ink);
+            }
+            if size < 4.0 || galley.size().y > rect.width() * 0.95 {
+                return;
+            }
+            let shape = egui::epaint::TextShape::new(rect.center(), galley, ink)
+                .with_angle_and_anchor(-std::f32::consts::FRAC_PI_2, Align2::CENTER_CENTER);
+            painter.with_clip_rect(rect).add(shape);
         }
     }
 }
@@ -1507,16 +1624,6 @@ fn callout_label(painter: &egui::Painter, position: Pos2, label: &str, color: Co
     painter.galley(rect.min + Vec2::new(4.0, 2.0), galley, color);
 }
 
-fn contrast_ink(background: Color32) -> Color32 {
-    let luminance =
-        u32::from(background.r()) + u32::from(background.g()) + u32::from(background.b());
-    if luminance > 390 {
-        theme::PAPER_INK
-    } else {
-        theme::TEXT
-    }
-}
-
 fn draw_label(painter: &egui::Painter, position: Pos2, label: &str, color: Color32, size: f32) {
     painter.text(
         position,
@@ -1666,4 +1773,46 @@ fn draw_error(painter: &egui::Painter, canvas: Rect, error: &str) {
         FontId::proportional(9.0),
         theme::TEXT,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panel_label_size_is_proportional_and_clamped() {
+        assert_eq!(panel_label_size(100.0), 13.0);
+        assert_eq!(panel_label_size(200.0), 17.0);
+        assert_eq!(panel_label_size(400.0), 26.0);
+    }
+
+    #[test]
+    fn spine_label_uses_the_requested_width_threshold() {
+        assert_eq!(spine_label_mode(3.9), SpineLabelMode::Hidden);
+        assert_eq!(spine_label_mode(35.9), SpineLabelMode::Rotated);
+        assert_eq!(spine_label_mode(36.0), SpineLabelMode::Horizontal);
+        assert_eq!(spine_label_mode(120.0), SpineLabelMode::Horizontal);
+    }
+
+    #[test]
+    fn panel_label_ink_uses_a_light_fallback_for_dark_cloth() {
+        assert_eq!(
+            panel_label_ink(CoverStyle::Softcover, [239, 236, 227]),
+            PANEL_LABEL_INK
+        );
+        assert_eq!(
+            panel_label_ink(CoverStyle::Hardcover, [239, 236, 227]),
+            PANEL_LABEL_INK
+        );
+        assert_eq!(
+            panel_label_ink(CoverStyle::Hardcover, [40, 52, 64]),
+            PANEL_LABEL_INK_LIGHT
+        );
+    }
+
+    #[test]
+    fn panel_dimension_label_uses_one_decimal_place() {
+        assert_eq!(panel_dimension_label(148.0, 210.0), "148.0 × 210.0 mm");
+        assert_eq!(panel_dimension_label(143.0, 217.0), "143.0 × 217.0 mm");
+    }
 }
