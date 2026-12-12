@@ -161,6 +161,24 @@ impl TemplateSheet {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SpineFormula {
+    /// Existing standalone formula: leaves × caliper × (1 + swell%).
+    #[default]
+    PercentSwell,
+    /// Typeset Studio sync formula: (pages / 2) × caliper + swell (mm).
+    MillimeterSwell,
+}
+
+impl SpineFormula {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::PercentSwell => "Percentage swell",
+            Self::MillimeterSwell => "Millimetre swell (Typeset sync)",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct CoverSettings {
     pub style: CoverStyle,
@@ -172,6 +190,8 @@ pub struct CoverSettings {
     pub paper: TextPaper,
     pub custom_caliper_mm: f64,
     pub swell_percent: f64,
+    pub spine_formula: SpineFormula,
+    pub swell_mm: f64,
     pub softcover_bleed: bool,
     pub softcover_bleed_mm: f64,
     pub board: BoardPreset,
@@ -198,6 +218,8 @@ impl Default for CoverSettings {
             paper: TextPaper::Bond20ShortGrain,
             custom_caliper_mm: 0.10,
             swell_percent: 8.0,
+            spine_formula: SpineFormula::PercentSwell,
+            swell_mm: 0.0,
             softcover_bleed: true,
             softcover_bleed_mm: 3.0,
             board: BoardPreset::Pt60,
@@ -225,7 +247,14 @@ impl CoverSettings {
 
     /// Exact text-block spine width after sewing swell.
     pub fn spine_width_mm(&self) -> f64 {
-        f64::from(self.sheet_count) * self.caliper_mm() * (1.0 + self.swell_percent / 100.0)
+        match self.spine_formula {
+            SpineFormula::PercentSwell => {
+                f64::from(self.sheet_count) * self.caliper_mm() * (1.0 + self.swell_percent / 100.0)
+            }
+            SpineFormula::MillimeterSwell => {
+                f64::from(self.sheet_count) * self.caliper_mm() + self.swell_mm.max(0.0)
+            }
+        }
     }
 
     pub fn build_geometry(&self) -> Result<CoverGeometry, String> {

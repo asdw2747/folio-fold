@@ -38,6 +38,10 @@ install -m644 "$ROOT/LICENSE" \
     "$APPDIR/usr/share/licenses/folio-fold/LICENSE"
 install -m644 "$ROOT/THIRD_PARTY_NOTICES.md" \
     "$APPDIR/usr/share/doc/folio-fold/THIRD_PARTY_NOTICES.md"
+install -m644 "$ROOT/assets/fonts/OFL-EBGaramond.txt" \
+    "$APPDIR/usr/share/doc/folio-fold/OFL-EBGaramond.txt"
+install -m644 "$ROOT/assets/fonts/OFL-LiberationSerif.txt" \
+    "$APPDIR/usr/share/doc/folio-fold/OFL-LiberationSerif.txt"
 cp -R "$ROOT/LICENSES" \
     "$APPDIR/usr/share/licenses/folio-fold/LICENSES"
 

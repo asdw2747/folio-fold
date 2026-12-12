@@ -8,13 +8,14 @@ use std::sync::Arc;
 use eframe::egui;
 
 use crate::cover_art::{load_cover_image, CoverArtwork, DecodedImage};
-use crate::cover_calc::{CoverGeometry, CoverSettings, CoverStyle};
+use crate::cover_calc::{CoverGeometry, CoverSettings, CoverStyle, SpineFormula};
 use crate::cover_export::{
     export_print_pdf, export_print_png, export_template_pdf, template_page_count, CoverExportKind,
     CoverExportReport,
 };
 use crate::impose::ImpositionPlan;
 use crate::pdf::{paths_conflict, sanitized_base_name, SourceInfo};
+use crate::typeset::{BookManuscript, TypesetDocument};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArtSlot {
@@ -121,7 +122,9 @@ impl CoverStudio {
             synced = true;
         }
         if !plan.sheets.is_empty() {
-            self.settings.sheet_count = u32::try_from(plan.sheets.len()).unwrap_or(u32::MAX);
+            // A text-block leaf carries two pages; the spine formula works in
+            // leaves, not physical imposition sheets.
+            self.settings.sheet_count = plan.padded_pages.div_ceil(2).max(1);
             synced = true;
         }
         if plan.signatures > 0 {
@@ -144,6 +147,32 @@ impl CoverStudio {
             } else {
                 "s"
             }
+        ));
+    }
+
+    /// Automatic Typeset Studio handoff. Trim, leaf count, signature count,
+    /// spine thickness, and the title/subtitle/author metadata all follow the
+    /// active manuscript. Cover layout and print exports are untouched.
+    pub fn sync_from_typeset(&mut self, document: &TypesetDocument, manuscript: &BookManuscript) {
+        self.settings.trim_width_mm = document.trim_width_mm;
+        self.settings.trim_height_mm = document.trim_height_mm;
+        self.settings.sheet_count = document.total_pages.div_ceil(2).max(1);
+        self.settings.signature_count = document.signature_count().max(1);
+        self.settings.spine_formula = SpineFormula::MillimeterSwell;
+        self.artwork.front_title = manuscript.title.clone();
+        self.artwork.front_subtitle = manuscript.subtitle.clone();
+        self.artwork.front_author = manuscript.author.clone();
+        if self.artwork.spine_text.text.trim().is_empty() && !manuscript.title.trim().is_empty() {
+            self.artwork.spine_text.text = manuscript.title.clone();
+        }
+        self.source_synced = true;
+        self.pending_status = Some(format!(
+            "Typeset synced: {:.1} x {:.1} mm trim · {} pages · {} leaves · spine {:.2} mm",
+            self.settings.trim_width_mm,
+            self.settings.trim_height_mm,
+            document.total_pages,
+            self.settings.sheet_count,
+            self.settings.spine_width_mm()
         ));
     }
 
@@ -422,11 +451,12 @@ mod tests {
                 })
                 .collect(),
             fingerprint: None,
+            bytes: None,
         }
     }
 
     #[test]
-    fn sync_uses_pdf_trim_sheet_and_signature_counts() {
+    fn sync_uses_pdf_trim_leaf_and_signature_counts() {
         let source = test_source();
         let plan = build_plan(BindingMode::Booklet, 4, 16, DuplexFlip::ShortEdge);
         let mut studio = CoverStudio::default();
@@ -434,8 +464,33 @@ mod tests {
         assert!(studio.source_synced);
         assert!((studio.settings.trim_width_mm - 400.0 / crate::layout::PT_PER_MM).abs() < 1e-9);
         assert!((studio.settings.trim_height_mm - 600.0 / crate::layout::PT_PER_MM).abs() < 1e-9);
-        assert_eq!(studio.settings.sheet_count, 4);
+        assert_eq!(studio.settings.sheet_count, 8);
         assert_eq!(studio.settings.signature_count, 1);
+    }
+
+    #[test]
+    fn typeset_sync_updates_trim_metadata_and_millimetre_spine() {
+        use crate::typeset::{layout, BookManuscript, TypesetSettings};
+        let mut manuscript = BookManuscript::blank();
+        manuscript.title = "Synced Book".to_string();
+        manuscript.subtitle = "A Subtitle".to_string();
+        manuscript.author = "A. Author".to_string();
+        manuscript.front_matter.title = manuscript.title.clone();
+        let document = layout::paginate(&manuscript, &TypesetSettings::default());
+        let mut studio = CoverStudio::default();
+        studio.sync_from_typeset(&document, &manuscript);
+        assert!((studio.settings.trim_width_mm - document.trim_width_mm).abs() < 1e-9);
+        assert_eq!(
+            studio.settings.sheet_count,
+            document.total_pages.div_ceil(2)
+        );
+        assert_eq!(studio.settings.signature_count, document.signature_count());
+        assert_eq!(studio.artwork.front_title, "Synced Book");
+        assert_eq!(studio.artwork.front_subtitle, "A Subtitle");
+        assert_eq!(studio.artwork.front_author, "A. Author");
+        let expected = f64::from(studio.settings.sheet_count) * studio.settings.caliper_mm()
+            + studio.settings.swell_mm;
+        assert!((studio.settings.spine_width_mm() - expected).abs() < 1e-9);
     }
 
     #[test]

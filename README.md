@@ -2,17 +2,47 @@
 
 <p align="center"><img src="assets/icon.png" width="112" alt="FolioFold application icon"></p>
 
-**FolioFold** is a native, cross-platform PDF imposition and cover-engineering studio for physical bookbinding. Drop in a normal reading-order PDF, choose a fold scheme, tune paper, margins, creep, and printer marks, then export a duplex-ready sheet sequence where every page lands where the binder expects it. Switch to **Cover & Case Studio** to calculate the spine, boards, hinges, turn-ins, and a full wrap from the same PDF, then export a 1:1 cutting template and print-ready cover artwork.
+**FolioFold** is a native, cross-platform bookmaking suite for physical bindery work. Set a manuscript in **Typeset Studio**, send the shaped interior straight to **Imposition**, then carry its trim, page count, title metadata, and spine thickness into **Cover & Case Studio** — all in one desktop app.
 
-Built in pure Rust with `eframe` / `egui`, `lopdf`, `jxl-oxide`, and `ab_glyph`. Source pages are embedded as Form XObjects rather than rasterized: text stays text, fonts stay embedded, vector artwork stays vector, and images are copied losslessly. No external PDF, image, or font tools are used.
+Built in pure Rust with `eframe` / `egui`, `cosmic-text`, `lopdf`, `jxl-oxide`, and `ttf-parser`. Typeset text is shaped and measured once, then written as real embedded-font PDF text. Imposed source pages are embedded as Form XObjects rather than rasterized: text stays text, fonts stay embedded, vector artwork stays vector, and images are copied losslessly. No external PDF, image, or font tools are used.
+
+The Linux and static-CRT Windows executables are single-file, self-contained binaries. Book fonts, the en-us hyphenation dictionary, and all runtime assets are compiled into the executable with `include_bytes!` and embedded crate features.
 
 [GitHub repository and releases](https://github.com/asdw2747/folio-fold)
 
 ![FolioFold booklet preview](docs/screenshot.png)
 
-*Text Block Imposition mode with front/back physical-sheet preview, fold guides, trim marks, duplex flip indicator, and live signature/sheet counts. The Cover & Case Studio uses the same dark-slate workspace.*
+*Text Block Imposition mode with front/back physical-sheet preview, fold guides, trim marks, duplex flip indicator, and live signature/sheet counts.*
+
+![FolioFold Typeset Studio](docs/typeset-screenshot.png)
+
+*Typeset Studio with a live verso/recto spread, shaped body text, front matter, chapter editor, typography inspector, and direct handoff to Imposition.*
 
 ## Features
+
+### Typeset Studio
+
+- **Three-stage workflow:** Typeset Studio → Imposition → Cover & Case Studio, with an in-memory interior handoff that does not require a temporary PDF file.
+- **Import EPUB, Markdown, and plain text** into an editable `BookManuscript`. EPUB spine order, headings, paragraph structure, emphasis, blockquotes, and scene breaks are normalized into chapters and inline runs.
+- **Built-in Markdown editor** with a chapter list, reorder/duplicate/delete controls, word count, and a formatting toolbar.
+- **Structured front matter**: optional half-title, full title page with three presets, copyright/edition page, dedication, and a customizable colophon.
+- **Professional text setting**:
+  - bundled EB Garamond and Liberation Serif faces with regular, italic, bold, and bold-italic styles;
+  - shaping and measurement through `cosmic-text`;
+  - embedded en-us Knuth–Liang hyphenation;
+  - justified lines with safe word-space limits;
+  - first-line indents and suppression after chapter titles and scene ornaments;
+  - optional two- or three-line drop caps;
+  - scene-break ornaments;
+  - widow/orphan protection;
+  - continuous, new-page, or recto chapter starts;
+  - mirrored inside/outside margins;
+  - running headers and folios with `{title}`, `{author}`, `{chapter}`, and `{page}` tokens;
+  - signature-aware padding to whole signatures and blank flyleaves.
+- **Live verso/recto spread** with exact shaped text, trim/margin/baseline guides, signature badges, page navigation, zoom/pan, and fit reset.
+- **Vector interior PDF export** with a `MediaBox` and `TrimBox` at the selected trim size, embedded Type0/CID fonts, ToUnicode maps, and document metadata.
+- **Project files** (`*.folio`) persist the manuscript, front matter, colophon, typeset settings, cover metadata, and active workspace.
+- **Automatic Cover & Case sync** of title, subtitle, author, trim size, leaf count, signature count, and a millimetre spine model: `(total_pages / 2) × paper_thickness_mm + swell_mm`.
 
 ### Imposition modes
 
@@ -23,13 +53,15 @@ Built in pure Rust with `eframe` / `egui`, `lopdf`, `jxl-oxide`, and `ab_glyph`.
 
 ### Cover & Case Studio
 
-- Top-level **Text Block Imposition** / **Cover & Case Studio** switcher. The text-block plan and separate-signature export workflow stay intact.
-- **Automatic PDF sync** of trimmed page width/height, physical sheet count, and signature count, with manual standalone entry when no PDF is loaded or sync is disabled.
+- Three-stage **Typeset Studio / Imposition / Cover & Case Studio** switcher. The text-block plan and separate-signature export workflow stay intact.
+- **Automatic Typeset sync** of title, subtitle, author, trim, leaf count, signature count, and spine thickness, plus automatic PDF sync for external interiors.
+- **Automatic PDF sync** of trimmed page width/height, leaf count, and signature count, with manual standalone entry when no PDF is loaded or sync is disabled.
 - **Paper stock and sewing swell calculator**:
   - `20 lb short-grain` preset at `0.10 mm/sheet`.
   - `24 lb` at `0.12 mm/sheet`, `28 lb` at `0.14 mm/sheet`, and custom caliper.
-  - Configurable sewing swell percentage, default `8%`.
-  - Exact spine width: `sheets × caliper × (1 + swell%)`.
+  - Standalone percentage swell, default `8%`.
+  - Typeset-synced millimetre swell: `leaves × caliper + swell_mm`.
+  - Exact spine width for either model.
 - **Cardstock Drawn-On Softcover**:
   - Exact full-wrap width and height.
   - Optional trim bleed, default `3.0 mm`.
@@ -161,7 +193,7 @@ cargo build --release
 The result is:
 
 ```text
-dist/FolioFold-1.2.2-x86_64.AppImage
+dist/FolioFold-1.3.0-x86_64.AppImage
 ```
 
 The AppImage bundles the executable, desktop entry, application icon, license, third-party notices, and license texts. It requires a Linux system with X11 or Wayland plus OpenGL, and the glibc version of the build host.
@@ -193,6 +225,17 @@ target/x86_64-pc-windows-msvc/release/folio-fold.exe
 The Windows build embeds the FolioFold application icon and version metadata as a PE resource via `winresource`. On Linux that requires `llvm-rc` on `PATH` (normally installed with LLVM); on Windows it uses the Windows SDK `rc.exe`.
 
 ## Usage
+
+### Typeset Studio workflow
+
+1. Start in **Typeset Studio** and choose **Import EPUB**, **Import MD / TXT**, or **New blank book**.
+2. Edit the book metadata, front matter, colophon, and chapter Markdown. Changes re-paginate automatically after a short debounce.
+3. Tune the trim, mirrored margins, typeface, size, leading, justification, hyphenation, drop caps, scene ornament, chapter starts, headers, and signature padding in the inspector.
+4. Review the live verso/recto spread and the signature badges.
+5. Press **Send to Imposition** for an in-memory handoff, or **Export Interior PDF** for a standalone vector interior.
+6. Continue through **Imposition** and **Cover & Case Studio**; the cover receives the typeset metadata and spine calculation automatically.
+
+### Imposition workflow
 
 1. Drop a PDF onto the window or press **Open PDF**.
 2. Pick a binding mode. `Booklet` and `Signatures` use 2-up duplex; `Quarto` and `Octavo` use folded-sheet grids.

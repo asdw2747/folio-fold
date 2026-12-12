@@ -1,6 +1,7 @@
 pub mod cover;
 pub mod panels;
 pub mod preview;
+pub mod typeset;
 
 use egui::{Align, Color32, FontId, Frame, Layout, Margin, RichText, Stroke, StrokeKind, Vec2};
 
@@ -13,10 +14,10 @@ pub fn workspace_bar(app: &mut FolioFoldApp, ui: &mut egui::Ui) {
         ui.add_space(6.0);
         for workspace in WorkspaceMode::ALL {
             let selected = app.workspace == workspace;
-            let label = if workspace == WorkspaceMode::CoverCaseStudio {
-                "COVER & CASE STUDIO"
-            } else {
-                "TEXT BLOCK IMPOSITION"
+            let label = match workspace {
+                WorkspaceMode::TypesetStudio => "TYPESET STUDIO",
+                WorkspaceMode::TextBlockImposition => "IMPOSITION",
+                WorkspaceMode::CoverCaseStudio => "COVER & CASE STUDIO",
             };
             let button =
                 egui::Button::new(RichText::new(label).strong().size(10.0).color(if selected {
@@ -46,6 +47,9 @@ pub fn workspace_bar(app: &mut FolioFoldApp, ui: &mut egui::Ui) {
         ui.add_space(10.0);
         ui.label(
             RichText::new(match app.workspace {
+                WorkspaceMode::TypesetStudio => {
+                    "Manuscript · front matter · shaped text · signature-aware pagination"
+                }
                 WorkspaceMode::TextBlockImposition => {
                     "Signature imposition · duplex sheets · separate-signature PDFs"
                 }
@@ -60,10 +64,10 @@ pub fn workspace_bar(app: &mut FolioFoldApp, ui: &mut egui::Ui) {
             ui.add_space(6.0);
             badge(
                 ui,
-                if app.workspace == WorkspaceMode::CoverCaseStudio {
-                    "1:1 MM GUIDE"
-                } else {
-                    "DUPLEX SHEETS"
+                match app.workspace {
+                    WorkspaceMode::TypesetStudio => "LIVE VERSO / RECTO",
+                    WorkspaceMode::TextBlockImposition => "DUPLEX SHEETS",
+                    WorkspaceMode::CoverCaseStudio => "1:1 MM GUIDE",
                 },
                 Color32::from_rgb(24, 34, 44),
                 theme::ACCENT,
@@ -74,6 +78,7 @@ pub fn workspace_bar(app: &mut FolioFoldApp, ui: &mut egui::Ui) {
 
 pub fn left_panel(app: &mut FolioFoldApp, ui: &mut egui::Ui) {
     match app.workspace {
+        WorkspaceMode::TypesetStudio => typeset::left_panel(app, ui),
         WorkspaceMode::TextBlockImposition => panels::left_panel(app, ui),
         WorkspaceMode::CoverCaseStudio => cover::left_panel(app, ui),
     }
@@ -81,6 +86,7 @@ pub fn left_panel(app: &mut FolioFoldApp, ui: &mut egui::Ui) {
 
 pub fn right_panel(app: &mut FolioFoldApp, ui: &mut egui::Ui) {
     match app.workspace {
+        WorkspaceMode::TypesetStudio => typeset::right_panel(app, ui),
         WorkspaceMode::TextBlockImposition => panels::right_panel(app, ui),
         WorkspaceMode::CoverCaseStudio => cover::right_panel(app, ui),
     }
@@ -88,6 +94,7 @@ pub fn right_panel(app: &mut FolioFoldApp, ui: &mut egui::Ui) {
 
 pub fn preview_panel(app: &mut FolioFoldApp, ui: &mut egui::Ui) {
     match app.workspace {
+        WorkspaceMode::TypesetStudio => typeset::preview_panel(app, ui),
         WorkspaceMode::TextBlockImposition => preview::preview_panel(app, ui),
         WorkspaceMode::CoverCaseStudio => cover::canvas(app, ui),
     }
@@ -125,7 +132,7 @@ pub fn header(app: &mut FolioFoldApp, ui: &mut egui::Ui) {
             });
             ui.label(
                 RichText::new(
-                    "PDF imposition, signature layout, and cover engineering for bookbinders",
+                    "Book typesetting, PDF imposition, and cover engineering for binders",
                 )
                 .size(9.5)
                 .color(theme::FAINT),
@@ -134,6 +141,15 @@ pub fn header(app: &mut FolioFoldApp, ui: &mut egui::Ui) {
 
         ui.add_space(8.0);
         match app.workspace {
+            WorkspaceMode::TypesetStudio => {
+                header_stat(ui, "PAGES", &app.typeset.document.total_pages.to_string());
+                header_stat(
+                    ui,
+                    "CHAPTERS",
+                    &app.typeset.manuscript.chapters.len().to_string(),
+                );
+                header_stat(ui, "WORDS", &app.typeset.total_words().to_string());
+            }
             WorkspaceMode::TextBlockImposition => {
                 let pages = app
                     .source
@@ -158,23 +174,32 @@ pub fn header(app: &mut FolioFoldApp, ui: &mut egui::Ui) {
                     "SPINE",
                     &format!("{:.1} mm", app.cover.settings.spine_width_mm()),
                 );
-                header_stat(ui, "SHEETS", &app.cover.settings.sheet_count.to_string());
+                header_stat(ui, "LEAVES", &app.cover.settings.sheet_count.to_string());
             }
         }
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let typeset_mode = app.workspace == WorkspaceMode::TypesetStudio;
             let cover_mode = app.workspace == WorkspaceMode::CoverCaseStudio;
             let cover_ready = cover_mode
                 && app.cover.geometry().is_ok()
                 && !app.cover.exporting
                 && app.cover.loading_art.is_none()
                 && !app.loading;
-            let enabled = if cover_mode {
+            let enabled = if typeset_mode {
+                !app.typeset_exporting
+            } else if cover_mode {
                 cover_ready
             } else {
                 app.can_export()
             };
-            let export_text = if cover_mode {
+            let export_text = if typeset_mode {
+                if app.typeset_exporting {
+                    "Writing interior…"
+                } else {
+                    "Export Interior PDF"
+                }
+            } else if cover_mode {
                 if app.cover.exporting {
                     "Exporting…"
                 } else {
@@ -194,33 +219,74 @@ pub fn header(app: &mut FolioFoldApp, ui: &mut egui::Ui) {
                 .min_size(Vec2::new(156.0, 32.0));
             if ui
                 .add_enabled(enabled, export_button)
-                .on_hover_text(if cover_mode {
+                .on_hover_text(if typeset_mode {
+                    "Write the vector interior PDF with embedded book fonts."
+                } else if cover_mode {
                     "Write the full-size print-ready cover PDF."
                 } else {
                     "Write the imposed sheet sequence as a print-ready PDF."
                 })
                 .clicked()
             {
-                if cover_mode {
+                if typeset_mode {
+                    app.start_typeset_export_dialog();
+                } else if cover_mode {
                     crate::ui::cover::export_dialog(app, CoverExportKind::PrintPdf);
                 } else {
                     app.start_export();
                 }
             }
 
-            let open = egui::Button::new(RichText::new("Open PDF").size(12.0))
-                .min_size(Vec2::new(94.0, 32.0));
-            if ui
-                .add_enabled(!app.loading, open)
-                .on_hover_text(if cover_mode {
-                    "Choose a PDF to sync trim, sheet count, and signatures."
-                } else {
-                    "Choose a PDF to impose."
-                })
-                .clicked()
-            {
-                app.open_pdf_dialog();
+            if !typeset_mode {
+                let open = egui::Button::new(RichText::new("Open PDF").size(12.0))
+                    .min_size(Vec2::new(94.0, 32.0));
+                if ui
+                    .add_enabled(!app.loading, open)
+                    .on_hover_text(if cover_mode {
+                        "Choose a PDF to sync trim, sheet count, and signatures."
+                    } else {
+                        "Choose a PDF to impose."
+                    })
+                    .clicked()
+                {
+                    app.open_pdf_dialog();
+                }
             }
+
+            ui.menu_button(RichText::new("Project").size(11.5), |ui| {
+                if ui.button("New project").clicked() {
+                    app.new_project();
+                    ui.close();
+                }
+                if ui.button("Open project…").clicked() {
+                    app.open_project_dialog();
+                    ui.close();
+                }
+                if ui.button("Save project").clicked() {
+                    app.save_project_dialog();
+                    ui.close();
+                }
+                if ui.button("Save project as…").clicked() {
+                    app.save_project_as();
+                    ui.close();
+                }
+                ui.separator();
+                ui.label(
+                    RichText::new(if app.project_dirty {
+                        "Unsaved changes"
+                    } else if app.project_path.is_some() {
+                        "Saved"
+                    } else {
+                        "No project file yet"
+                    })
+                    .size(8.5)
+                    .color(if app.project_dirty {
+                        theme::WARNING
+                    } else {
+                        theme::FAINT
+                    }),
+                );
+            });
 
             Frame::new()
                 .fill(Color32::from_rgba_unmultiplied(77, 208, 200, 18))
@@ -263,7 +329,12 @@ fn header_stat(ui: &mut egui::Ui, label: &str, value: &str) {
 pub fn status_bar(app: &mut FolioFoldApp, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         ui.add_space(3.0);
-        if app.loading || app.exporting || app.exporting_signatures || app.cover.is_busy() {
+        if app.loading
+            || app.exporting
+            || app.exporting_signatures
+            || app.typeset_exporting
+            || app.cover.is_busy()
+        {
             ui.add(egui::Spinner::new().size(12.0).color(theme::ACCENT));
         } else {
             ui.painter().circle_filled(
@@ -275,10 +346,33 @@ pub fn status_bar(app: &mut FolioFoldApp, ui: &mut egui::Ui) {
         }
         ui.label(RichText::new(&app.status).size(9.5).color(theme::MUTED));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if app.workspace == WorkspaceMode::CoverCaseStudio {
+            if app.workspace == WorkspaceMode::TypesetStudio {
+                let studio = &app.typeset;
                 ui.label(
                     RichText::new(format!(
-                        "{} · trim {:.1} x {:.1} mm · spine {:.2} mm · {} sheets",
+                        "{} pages · {} signatures · {:.0} × {:.0} mm · {:.1}/{:.1} pt",
+                        studio.document.total_pages,
+                        studio.document.signature_count(),
+                        studio.document.trim_width_mm,
+                        studio.document.trim_height_mm,
+                        studio.settings.font_size_pt,
+                        studio.settings.line_height_pt()
+                    ))
+                    .size(8.5)
+                    .color(theme::FAINT),
+                );
+                if studio.controller.is_dirty() {
+                    ui.separator();
+                    ui.label(
+                        RichText::new("SETTING TYPE…")
+                            .size(8.0)
+                            .color(theme::WARNING),
+                    );
+                }
+            } else if app.workspace == WorkspaceMode::CoverCaseStudio {
+                ui.label(
+                    RichText::new(format!(
+                        "{} · trim {:.1} x {:.1} mm · spine {:.2} mm · {} leaves",
                         app.cover.settings.style.short_label(),
                         app.cover.settings.trim_width_mm,
                         app.cover.settings.trim_height_mm,
@@ -291,7 +385,7 @@ pub fn status_bar(app: &mut FolioFoldApp, ui: &mut egui::Ui) {
                 if app.cover.source_synced {
                     ui.separator();
                     ui.label(
-                        RichText::new("SYNCED FROM PDF")
+                        RichText::new("SYNCED FROM TYPESET / PDF")
                             .size(8.0)
                             .color(theme::ACCENT),
                     );
@@ -330,7 +424,11 @@ fn status_color(app: &FolioFoldApp) -> Color32 {
         theme::ERROR
     } else if app.status.starts_with("Loaded")
         || app.status.starts_with("Exported")
+        || app.status.starts_with("Imported")
+        || app.status.starts_with("Saved")
+        || app.status.starts_with("Opened")
         || app.status.starts_with("Cover synced")
+        || app.status.starts_with("Typeset synced")
     {
         theme::SUCCESS
     } else {
@@ -364,10 +462,10 @@ pub fn drag_overlay(ctx: &egui::Context, workspace: WorkspaceMode) {
     painter.text(
         center,
         egui::Align2::CENTER_CENTER,
-        if workspace == WorkspaceMode::CoverCaseStudio {
-            "DROP PDF TO SYNC COVER"
-        } else {
-            "DROP PDF TO IMPOSE"
+        match workspace {
+            WorkspaceMode::TypesetStudio => "DROP EPUB, MARKDOWN, OR TEXT",
+            WorkspaceMode::TextBlockImposition => "DROP PDF TO IMPOSE",
+            WorkspaceMode::CoverCaseStudio => "DROP PDF TO SYNC COVER",
         },
         FontId::proportional(20.0),
         theme::TEXT,
@@ -376,7 +474,11 @@ pub fn drag_overlay(ctx: &egui::Context, workspace: WorkspaceMode) {
         center + Vec2::new(0.0, 24.0),
         egui::Align2::CENTER_CENTER,
         if count == 1 {
-            "Release to read the page tree".to_string()
+            if workspace == WorkspaceMode::TypesetStudio {
+                "Release to import and set type".to_string()
+            } else {
+                "Release to read the page tree".to_string()
+            }
         } else {
             format!("Release to load the first of {count} files")
         },

@@ -180,6 +180,11 @@ pub struct CoverArtwork {
     pub back: Option<Arc<DecodedImage>>,
     pub spine_text: SpineTextStyle,
     pub background: [u8; 3],
+    /// Metadata mirrored from Typeset Studio. These fields are intentionally
+    /// data-only in this release; cover typography layout is unchanged.
+    pub front_title: String,
+    pub front_subtitle: String,
+    pub front_author: String,
 }
 
 impl Default for CoverArtwork {
@@ -189,6 +194,9 @@ impl Default for CoverArtwork {
             back: None,
             spine_text: SpineTextStyle::default(),
             background: [239, 236, 227],
+            front_title: String::new(),
+            front_subtitle: String::new(),
+            front_author: String::new(),
         }
     }
 }

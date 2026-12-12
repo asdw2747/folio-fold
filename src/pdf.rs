@@ -64,25 +64,54 @@ pub struct SourceInfo {
     pub pdf_version: String,
     pub pages: Vec<SourcePage>,
     pub fingerprint: Option<SourceFingerprint>,
+    /// In-memory PDF payload used for a Typeset Studio handoff. File-backed
+    /// sources leave this as `None`.
+    pub bytes: Option<Arc<Vec<u8>>>,
 }
 
 impl SourceInfo {
     pub fn load(path: &Path) -> Result<Self> {
         let document = Document::load(path)
             .with_context(|| format!("Could not open PDF {}", path.display()))?;
+        Self::from_document(
+            &document,
+            path.to_path_buf(),
+            None,
+            SourceFingerprint::from_path(path),
+            None,
+        )
+    }
+
+    /// Inspect an in-memory PDF produced by Typeset Studio.
+    pub fn from_pdf_bytes(bytes: Vec<u8>, title: String, virtual_name: &str) -> Result<Self> {
+        let document = Document::load_mem(&bytes)
+            .with_context(|| "Could not inspect the generated interior PDF.")?;
+        let cleaned = sanitized_base_name(virtual_name);
+        let mut path = PathBuf::from(cleaned);
+        path.set_extension("pdf");
+        Self::from_document(&document, path, Some(title), None, Some(Arc::new(bytes)))
+    }
+
+    fn from_document(
+        document: &Document,
+        path: PathBuf,
+        title_hint: Option<String>,
+        fingerprint: Option<SourceFingerprint>,
+        bytes: Option<Arc<Vec<u8>>>,
+    ) -> Result<Self> {
         if document.is_encrypted() {
             bail!(
                 "{} is encrypted. Remove the PDF password protection first.",
                 path.display()
             );
         }
-        let page_ids = page_ids(&document);
+        let page_ids = page_ids(document);
         if page_ids.is_empty() {
             bail!("{} contains no pages.", path.display());
         }
         let mut pages = Vec::with_capacity(page_ids.len());
         for (index, page_id) in page_ids.iter().copied().enumerate() {
-            let geometry = page_geometry(&document, page_id)
+            let geometry = page_geometry(document, page_id)
                 .with_context(|| format!("Could not inspect page {}", index + 1))?;
             let (width_pt, height_pt) = geometry.visual_size();
             pages.push(SourcePage {
@@ -93,18 +122,21 @@ impl SourceInfo {
                 user_unit: geometry.user_unit,
             });
         }
-        let title = document_title(&document)
+        let title = title_hint
+            .filter(|title| !title.trim().is_empty())
+            .or_else(|| document_title(document))
             .or_else(|| {
                 path.file_stem()
                     .map(|stem| stem.to_string_lossy().to_string())
             })
             .unwrap_or_else(|| "Untitled PDF".to_string());
         Ok(Self {
-            path: path.to_path_buf(),
+            path,
             title,
             pdf_version: document.version.clone(),
             pages,
-            fingerprint: SourceFingerprint::from_path(path),
+            fingerprint,
+            bytes,
         })
     }
 
@@ -333,6 +365,39 @@ impl LoadedDocument {
     fn load(path: &Path) -> Result<Self> {
         let document = Document::load(path)
             .with_context(|| format!("Could not open PDF {}", path.display()))?;
+        Self::from_document(
+            document,
+            path.to_path_buf(),
+            None,
+            SourceFingerprint::from_path(path),
+            None,
+        )
+    }
+
+    fn from_source(source: &SourceInfo) -> Result<Self> {
+        let document = if let Some(bytes) = &source.bytes {
+            Document::load_mem(bytes)
+                .with_context(|| "Could not reopen the in-memory interior PDF.")?
+        } else {
+            Document::load(&source.path)
+                .with_context(|| format!("Could not open PDF {}", source.path.display()))?
+        };
+        Self::from_document(
+            document,
+            source.path.clone(),
+            Some(source.title.clone()),
+            source.fingerprint.clone(),
+            source.bytes.clone(),
+        )
+    }
+
+    fn from_document(
+        document: Document,
+        path: PathBuf,
+        title_hint: Option<String>,
+        fingerprint: Option<SourceFingerprint>,
+        bytes: Option<Arc<Vec<u8>>>,
+    ) -> Result<Self> {
         if document.is_encrypted() {
             bail!(
                 "{} is encrypted. Remove the PDF password protection first.",
@@ -358,18 +423,21 @@ impl LoadedDocument {
             });
             geometries.push(geometry);
         }
-        let title = document_title(&document)
+        let title = title_hint
+            .filter(|title| !title.trim().is_empty())
+            .or_else(|| document_title(&document))
             .or_else(|| {
                 path.file_stem()
                     .map(|stem| stem.to_string_lossy().to_string())
             })
             .unwrap_or_else(|| "Untitled PDF".to_string());
         let info = SourceInfo {
-            path: path.to_path_buf(),
+            path,
             title,
             pdf_version: document.version.clone(),
             pages,
-            fingerprint: SourceFingerprint::from_path(path),
+            fingerprint,
+            bytes,
         };
         Ok(Self {
             document,
@@ -413,6 +481,29 @@ pub fn export_imposed_pdf_with_cancel(
     settings: &ExportSettings,
     cancel: Arc<AtomicBool>,
 ) -> Result<ExportReport> {
+    let loaded = LoadedDocument::load(source_path)?;
+    export_imposed_loaded_with_cancel(loaded, source_path, output_path, settings, cancel)
+}
+
+/// Impose an already-inspected source, including an in-memory Typeset Studio
+/// interior that has no filesystem path.
+pub fn export_imposed_pdf_from_source_with_cancel(
+    source: &SourceInfo,
+    output_path: &Path,
+    settings: &ExportSettings,
+    cancel: Arc<AtomicBool>,
+) -> Result<ExportReport> {
+    let loaded = LoadedDocument::from_source(source)?;
+    export_imposed_loaded_with_cancel(loaded, &source.path, output_path, settings, cancel)
+}
+
+fn export_imposed_loaded_with_cancel(
+    loaded: LoadedDocument,
+    source_path: &Path,
+    output_path: &Path,
+    settings: &ExportSettings,
+    cancel: Arc<AtomicBool>,
+) -> Result<ExportReport> {
     let started = Instant::now();
     if paths_conflict(source_path, output_path) {
         bail!("The output path must be different from the source PDF.");
@@ -433,7 +524,6 @@ pub fn export_imposed_pdf_with_cancel(
     if cancel.load(Ordering::Relaxed) {
         bail!("Export cancelled.");
     }
-    let loaded = LoadedDocument::load(source_path)?;
     let source_pages = loaded.page_ids.len() as u32;
     let plan = build_plan(
         settings.mode,
@@ -592,6 +682,37 @@ pub fn export_signature_pdfs_with_cancel(
     overwrite: bool,
     cancel: Arc<AtomicBool>,
 ) -> Result<SignatureExportReport> {
+    let loaded = LoadedDocument::load(source_path)?;
+    export_signature_pdfs_from_loaded(loaded, source_path, output_dir, settings, overwrite, cancel)
+}
+
+/// Per-signature export from an in-memory Typeset Studio interior.
+pub fn export_signature_pdfs_from_source_with_cancel(
+    source: &SourceInfo,
+    output_dir: &Path,
+    settings: &ExportSettings,
+    overwrite: bool,
+    cancel: Arc<AtomicBool>,
+) -> Result<SignatureExportReport> {
+    let loaded = LoadedDocument::from_source(source)?;
+    export_signature_pdfs_from_loaded(
+        loaded,
+        &source.path,
+        output_dir,
+        settings,
+        overwrite,
+        cancel,
+    )
+}
+
+fn export_signature_pdfs_from_loaded(
+    loaded: LoadedDocument,
+    source_path: &Path,
+    output_dir: &Path,
+    settings: &ExportSettings,
+    overwrite: bool,
+    cancel: Arc<AtomicBool>,
+) -> Result<SignatureExportReport> {
     let started = Instant::now();
     if cancel.load(Ordering::Relaxed) {
         bail!("Export cancelled.");
@@ -602,7 +723,6 @@ pub fn export_signature_pdfs_with_cancel(
             output_dir.display()
         );
     }
-    let loaded = LoadedDocument::load(source_path)?;
     let source_pages = loaded.page_ids.len() as u32;
     let plan = build_plan(
         settings.mode,
@@ -1502,6 +1622,7 @@ mod tests {
                 },
             ],
             fingerprint: None,
+            bytes: None,
         };
         assert!(info.uniform_page_size().is_none());
         assert_eq!(info.representative_page_size(), Some((500.0, 700.0)));

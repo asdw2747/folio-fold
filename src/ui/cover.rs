@@ -146,7 +146,7 @@ fn source_card(app: &mut FolioFoldApp, ui: &mut Ui) {
                 badge(ui, "SYNCED", Color32::from_rgb(24, 46, 45), theme::ACCENT);
                 ui.label(
                     RichText::new(format!(
-                        "{:.1} x {:.1} mm trim · {} sheets · {} signature{}",
+                        "{:.1} x {:.1} mm trim · {} leaves · {} signature{}",
                         app.cover.settings.trim_width_mm,
                         app.cover.settings.trim_height_mm,
                         app.cover.settings.sheet_count,
@@ -160,6 +160,27 @@ fn source_card(app: &mut FolioFoldApp, ui: &mut Ui) {
                     .size(8.5)
                     .color(theme::MUTED),
                 );
+                if !app.cover.artwork.front_title.is_empty() {
+                    ui.label(
+                        RichText::new(format!("Title: {}", app.cover.artwork.front_title))
+                            .size(8.5)
+                            .color(theme::TEXT),
+                    );
+                }
+                if !app.cover.artwork.front_subtitle.is_empty() {
+                    ui.label(
+                        RichText::new(format!("Subtitle: {}", app.cover.artwork.front_subtitle))
+                            .size(8.0)
+                            .color(theme::MUTED),
+                    );
+                }
+                if !app.cover.artwork.front_author.is_empty() {
+                    ui.label(
+                        RichText::new(format!("Author: {}", app.cover.artwork.front_author))
+                            .size(8.0)
+                            .color(theme::MUTED),
+                    );
+                }
             });
         } else {
             labeled_mm_row(
@@ -177,7 +198,7 @@ fn source_card(app: &mut FolioFoldApp, ui: &mut Ui) {
                 1000.0,
             );
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Sheets").size(9.0).color(theme::MUTED));
+                ui.label(RichText::new("Leaves").size(9.0).color(theme::MUTED));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add(
                         egui::DragValue::new(&mut app.cover.settings.sheet_count)
@@ -262,33 +283,63 @@ fn paper_card(app: &mut FolioFoldApp, ui: &mut Ui) {
         }
 
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Sewing swell").size(9.0).color(theme::MUTED));
+            let mm_formula = app.cover.settings.spine_formula
+                == crate::cover_calc::SpineFormula::MillimeterSwell;
+            ui.label(
+                RichText::new(if mm_formula {
+                    "Sewing swell (mm)"
+                } else {
+                    "Sewing swell"
+                })
+                .size(9.0)
+                .color(theme::MUTED),
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let mut swell = app.cover.settings.swell_percent;
-                if ui
-                    .add(
-                        egui::Slider::new(&mut swell, 0.0..=30.0)
-                            .fixed_decimals(1)
-                            .suffix(" %"),
-                    )
-                    .changed()
-                {
-                    app.cover.settings.swell_percent = swell;
+                if mm_formula {
+                    let mut swell = app.cover.settings.swell_mm;
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut swell, 0.0..=10.0)
+                                .fixed_decimals(2)
+                                .suffix(" mm"),
+                        )
+                        .changed()
+                    {
+                        app.cover.settings.swell_mm = swell;
+                    }
+                } else {
+                    let mut swell = app.cover.settings.swell_percent;
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut swell, 0.0..=30.0)
+                                .fixed_decimals(1)
+                                .suffix(" %"),
+                        )
+                        .changed()
+                    {
+                        app.cover.settings.swell_percent = swell;
+                    }
                 }
             });
         });
         let settings = &app.cover.settings;
-        ui.label(
-            RichText::new(format!(
-                "{} sheets × {:.3} mm × {:.2} swell = {:.2} mm spine",
+        let formula = match settings.spine_formula {
+            crate::cover_calc::SpineFormula::PercentSwell => format!(
+                "{} leaves × {:.3} mm × {:.2} swell = {:.2} mm spine",
                 settings.sheet_count,
                 settings.caliper_mm(),
                 1.0 + settings.swell_percent / 100.0,
                 settings.spine_width_mm()
-            ))
-            .size(8.5)
-            .color(theme::ACCENT),
-        );
+            ),
+            crate::cover_calc::SpineFormula::MillimeterSwell => format!(
+                "{} leaves × {:.3} mm + {:.2} mm swell = {:.2} mm spine",
+                settings.sheet_count,
+                settings.caliper_mm(),
+                settings.swell_mm,
+                settings.spine_width_mm()
+            ),
+        };
+        ui.label(RichText::new(formula).size(8.5).color(theme::ACCENT));
         ui.label(
             RichText::new(format!(
                 "{} signatures · signature count is synced for reference",

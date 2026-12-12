@@ -15,7 +15,12 @@ fn main() {
         .filter(|path| {
             path.extension()
                 .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
+                .is_some_and(|extension| {
+                    matches!(
+                        extension.to_ascii_lowercase().as_str(),
+                        "pdf" | "epub" | "md" | "markdown" | "txt" | "text" | "folio"
+                    )
+                })
         })
         .collect();
 
