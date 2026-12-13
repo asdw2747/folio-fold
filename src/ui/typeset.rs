@@ -1,5 +1,7 @@
 //! Typeset Studio: manuscript editor, live verso/recto spread, and inspector.
 
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+
 use eframe::egui::{
     self, Align, Align2, Color32, FontId, Layout, Pos2, Rect, RichText, ScrollArea, Sense, Stroke,
     StrokeKind, Ui, Vec2,
@@ -9,8 +11,8 @@ use crate::app::FolioFoldApp;
 use crate::theme;
 use crate::typeset::import::chapter_blocks;
 use crate::typeset::{
-    layout, Block, BookFont, BookManuscript, ChapterStart, PageKind, TitlePageStyle, TrimPreset,
-    TypesetController, TypesetDocument, TypesetPage, TypesetSettings,
+    layout, Block, BookFont, BookManuscript, Chapter, ChapterStart, PageKind, TitlePageStyle,
+    TrimPreset, TypesetController, TypesetDocument, TypesetPage, TypesetSettings,
 };
 
 use super::{badge, card, section_title};
@@ -27,6 +29,8 @@ pub struct TypesetStudio {
     pub zoom: f32,
     pub pan: Vec2,
     pub show_guides: bool,
+    repaginate_rx: Option<Receiver<(u64, TypesetDocument)>>,
+    repaginating: bool,
 }
 
 impl Default for TypesetStudio {
@@ -44,16 +48,24 @@ impl Default for TypesetStudio {
             zoom: 1.0,
             pan: Vec2::ZERO,
             show_guides: true,
+            repaginate_rx: None,
+            repaginating: false,
         }
     }
 }
 
 impl TypesetStudio {
     pub fn repaginate(&mut self) {
+        self.repaginate_rx = None;
+        self.repaginating = false;
         self.document = layout::paginate(&self.manuscript, &self.settings);
         self.controller.mark_clean();
         self.controller.set_error(None);
         self.clamp_spread();
+    }
+
+    pub fn is_repaginating(&self) -> bool {
+        self.repaginating
     }
 
     pub fn mark_changed(&mut self) {
@@ -61,8 +73,40 @@ impl TypesetStudio {
     }
 
     pub fn tick(&mut self) {
-        if self.controller.take_due().is_some() {
-            self.repaginate();
+        if let Some(rx) = &self.repaginate_rx {
+            match rx.try_recv() {
+                Ok((generation, document)) => {
+                    self.repaginate_rx = None;
+                    self.repaginating = false;
+                    if generation == self.controller.generation() {
+                        self.document = document;
+                        self.controller.set_error(None);
+                        self.clamp_spread();
+                    }
+                }
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => {
+                    self.repaginate_rx = None;
+                    self.repaginating = false;
+                    self.controller.set_error(Some(
+                        "The pagination worker stopped unexpectedly.".to_string(),
+                    ));
+                }
+            }
+        }
+        if self.repaginating {
+            return;
+        }
+        if let Some(generation) = self.controller.take_due() {
+            let manuscript = self.manuscript.clone();
+            let settings = self.settings.clone();
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let document = layout::paginate(&manuscript, &settings);
+                let _ = tx.send((generation, document));
+            });
+            self.repaginate_rx = Some(rx);
+            self.repaginating = true;
         }
     }
 
@@ -95,11 +139,7 @@ impl TypesetStudio {
             self.spread_right = 1;
             return;
         }
-        let max_right = if self.document.total_pages % 2 == 1 {
-            self.document.total_pages
-        } else {
-            self.document.total_pages.saturating_sub(1).max(1)
-        };
+        let max_right = max_spread_right(self.document.total_pages);
         if self.spread_right == 0 {
             self.spread_right = 1;
         }
@@ -107,14 +147,16 @@ impl TypesetStudio {
             self.spread_right += 1;
         }
         self.spread_right = self.spread_right.clamp(1, max_right);
-        if let Some(chapter) = self.document.pages.get(self.spread_right as usize - 1) {
-            if let Some(index) = chapter.chapter_index {
-                self.selected_chapter = self
-                    .selected_chapter
-                    .min(self.manuscript.chapters.len().saturating_sub(1));
-                let _ = index;
-            }
-        }
+    }
+}
+
+fn max_spread_right(total_pages: u32) -> u32 {
+    if total_pages == 0 {
+        1
+    } else if total_pages.is_multiple_of(2) {
+        total_pages + 1
+    } else {
+        total_pages
     }
 }
 
@@ -463,11 +505,13 @@ fn chapters_card(app: &mut FolioFoldApp, ui: &mut Ui) {
                     .add(egui::TextEdit::singleline(&mut title).desired_width(ui.available_width()))
                     .changed()
                 {
-                    chapter.title = title;
+                    set_chapter_title(chapter, title);
                     changed = true;
                 }
             });
             ui.add_space(3.0);
+            let editor_id = ui.make_persistent_id(("typeset-chapter-editor", chapter.id));
+            let mut markdown_changed = false;
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .add(egui::Button::new(RichText::new("B").strong().size(10.0)))
@@ -475,7 +519,7 @@ fn chapters_card(app: &mut FolioFoldApp, ui: &mut Ui) {
                     .clicked()
                 {
                     chapter.markdown.push_str("**bold text**");
-                    changed = true;
+                    markdown_changed = true;
                 }
                 if ui
                     .add(egui::Button::new(RichText::new("I").italics().size(10.0)))
@@ -483,14 +527,24 @@ fn chapters_card(app: &mut FolioFoldApp, ui: &mut Ui) {
                     .clicked()
                 {
                     chapter.markdown.push_str("*italic text*");
-                    changed = true;
+                    markdown_changed = true;
                 }
                 if ui
                     .add(egui::Button::new(RichText::new("❦ Scene break").size(9.0)))
                     .clicked()
                 {
                     chapter.markdown.push_str("\n\n***\n\n");
-                    changed = true;
+                    markdown_changed = true;
+                }
+                if ui
+                    .add(egui::Button::new(RichText::new("Paste").size(9.0)))
+                    .on_hover_text("Paste clipboard text at the editor cursor")
+                    .clicked()
+                {
+                    if let Some(text) = crate::clipboard::read_text() {
+                        markdown_changed |=
+                            paste_into_editor(ui.ctx(), editor_id, &mut chapter.markdown, &text);
+                    }
                 }
                 let mut drop_cap = studio.settings.drop_cap;
                 if ui
@@ -508,16 +562,18 @@ fn chapters_card(app: &mut FolioFoldApp, ui: &mut Ui) {
                     changed = true;
                 }
             });
+            if markdown_changed {
+                refresh_chapter_from_markdown(chapter);
+                changed = true;
+            }
             let editor = egui::TextEdit::multiline(&mut chapter.markdown)
+                .id(editor_id)
                 .font(FontId::monospace(10.5))
                 .desired_rows(16)
                 .desired_width(f32::INFINITY)
                 .hint_text("Write in Markdown. Headings, *emphasis*, **strong**, blockquotes, and *** scene breaks are supported.");
             if ui.add(editor).changed() {
-                if let Some(title) = markdown_chapter_title(&chapter.markdown) {
-                    chapter.title = title;
-                }
-                chapter.blocks = chapter_blocks(&chapter.markdown, &chapter.title);
+                refresh_chapter_from_markdown(chapter);
                 changed = true;
             }
         }
@@ -539,6 +595,95 @@ fn markdown_chapter_title(markdown: &str) -> Option<String> {
                 .map(|rest| rest.trim().to_string())
         }
     })
+}
+
+fn set_chapter_title(chapter: &mut Chapter, title: String) {
+    let title = title.trim().to_string();
+    if title.is_empty() {
+        return;
+    }
+    if let Some((start, end, level, indent)) = first_markdown_heading(&chapter.markdown) {
+        let replacement = format!("{indent}{} {title}", "#".repeat(level));
+        chapter.markdown.replace_range(start..end, &replacement);
+    } else {
+        chapter.markdown = format!("# {title}\n\n{}", chapter.markdown);
+    }
+    chapter.title = title;
+    chapter.blocks = chapter_blocks(&chapter.markdown, &chapter.title);
+}
+
+fn first_markdown_heading(markdown: &str) -> Option<(usize, usize, usize, &str)> {
+    let mut offset = 0;
+    for line in markdown.split_inclusive('\n') {
+        let content = line.trim_end_matches(['\n', '\r']);
+        let trimmed = content.trim_start();
+        let level = trimmed
+            .chars()
+            .take_while(|character| *character == '#')
+            .count();
+        if (1..=2).contains(&level) && trimmed.chars().nth(level) == Some(' ') {
+            let indent_len = content.len() - trimmed.len();
+            return Some((
+                offset + indent_len,
+                offset + content.len(),
+                level,
+                &content[..indent_len],
+            ));
+        }
+        offset += line.len();
+    }
+    None
+}
+
+fn refresh_chapter_from_markdown(chapter: &mut Chapter) {
+    if let Some(title) = markdown_chapter_title(&chapter.markdown) {
+        chapter.title = title;
+    }
+    chapter.blocks = chapter_blocks(&chapter.markdown, &chapter.title);
+}
+
+fn char_to_byte_index(text: &str, char_index: usize) -> usize {
+    if char_index == 0 {
+        return 0;
+    }
+    text.char_indices()
+        .nth(char_index)
+        .map_or(text.len(), |(byte_index, _)| byte_index)
+}
+
+fn paste_into_editor(
+    ctx: &egui::Context,
+    editor_id: egui::Id,
+    text: &mut String,
+    clipboard: &str,
+) -> bool {
+    if clipboard.is_empty() {
+        return false;
+    }
+    let state = egui::widgets::text_edit::TextEditState::load(ctx, editor_id);
+    let Some(mut state) = state else {
+        text.push_str(clipboard);
+        return true;
+    };
+    let Some(range) = state.cursor.char_range() else {
+        text.push_str(clipboard);
+        return true;
+    };
+    let sorted = range.as_sorted_char_range();
+    let start_char = sorted.start.0.min(text.chars().count());
+    let end_char = sorted.end.0.min(text.chars().count()).max(start_char);
+    let start_byte = char_to_byte_index(text, start_char);
+    let end_byte = char_to_byte_index(text, end_char);
+    text.replace_range(start_byte..end_byte, clipboard);
+    let new_cursor = start_char + clipboard.chars().count();
+    state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::one(
+            egui::text::CCursor::new(new_cursor),
+        )));
+    state.store(ctx, editor_id);
+    ctx.memory_mut(|memory| memory.request_focus(editor_id));
+    true
 }
 
 fn text_row(ui: &mut Ui, label: &str, value: &mut String) -> bool {
@@ -843,7 +988,7 @@ fn actions_card(app: &mut FolioFoldApp, ui: &mut Ui) {
         let send = egui::Button::new(RichText::new("Send to Imposition").strong().size(11.5))
             .fill(theme::ACCENT_DIM)
             .min_size(Vec2::new(ui.available_width(), 32.0));
-        if ui.add(send).clicked() {
+        if ui.add_enabled(!app.typeset_handoff_pending, send).clicked() {
             app.send_typeset_to_imposition();
         }
         let export = egui::Button::new(RichText::new("Export Interior PDF").size(11.0))
@@ -856,6 +1001,15 @@ fn actions_card(app: &mut FolioFoldApp, ui: &mut Ui) {
                 ui.add(egui::Spinner::new().size(12.0).color(theme::ACCENT));
                 ui.label(
                     RichText::new("Writing interior PDF…")
+                        .size(8.5)
+                        .color(theme::MUTED),
+                );
+            });
+        } else if app.typeset_handoff_pending {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(12.0).color(theme::ACCENT));
+                ui.label(
+                    RichText::new("Preparing imposition handoff…")
                         .size(8.5)
                         .color(theme::MUTED),
                 );
@@ -899,6 +1053,8 @@ pub fn preview_panel(app: &mut FolioFoldApp, ui: &mut Ui) {
         }
         let label = if app.typeset.spread_right <= 1 {
             "Opening · verso blank / recto 1".to_string()
+        } else if app.typeset.spread_right > app.typeset.document.total_pages {
+            format!("Verso {} / blank recto", app.typeset.document.total_pages)
         } else {
             format!(
                 "Verso {} / Recto {}",
@@ -908,7 +1064,10 @@ pub fn preview_panel(app: &mut FolioFoldApp, ui: &mut Ui) {
         };
         ui.label(RichText::new(label).size(9.0).color(theme::MUTED));
         if ui.button("Next").clicked() {
-            nav = Some((app.typeset.spread_right + 2).min(app.typeset.document.total_pages.max(1)));
+            nav = Some(
+                (app.typeset.spread_right + 2)
+                    .min(max_spread_right(app.typeset.document.total_pages)),
+            );
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui.button("Fit").clicked() {
@@ -968,15 +1127,12 @@ fn spread_canvas(app: &mut FolioFoldApp, ui: &mut Ui) {
         );
         return;
     }
-    let mut right_index = app
-        .typeset
-        .spread_right
-        .max(1)
-        .min(document.total_pages.max(1));
-    if right_index.is_multiple_of(2) {
-        right_index = right_index.saturating_sub(1).max(1);
-    }
-    let left_index = if right_index > 1 {
+    let total_pages = document.total_pages;
+    let right_index = app.typeset.spread_right.max(1);
+    let show_right = right_index <= total_pages && !right_index.is_multiple_of(2);
+    let left_index = if right_index > total_pages {
+        (total_pages > 0).then_some(total_pages)
+    } else if right_index > 1 {
         Some(right_index - 1)
     } else {
         None
@@ -1031,20 +1187,38 @@ fn spread_canvas(app: &mut FolioFoldApp, ui: &mut Ui) {
         );
         origin.x += page_w * scale + gap;
     }
-    if let Some(page) = document.pages.get(right_index as usize - 1) {
-        draw_page(
-            app,
-            painter.clone(),
-            page,
-            Rect::from_min_size(origin, Vec2::new(page_w * scale, page_h * scale)),
-            scale,
+    if show_right {
+        if let Some(page) = document.pages.get(right_index as usize - 1) {
+            draw_page(
+                app,
+                painter.clone(),
+                page,
+                Rect::from_min_size(origin, Vec2::new(page_w * scale, page_h * scale)),
+                scale,
+            );
+            draw_page_caption(
+                painter.clone(),
+                origin,
+                page,
+                "RECTO",
+                Some(&document.signature_boundary_label(page.signature)),
+            );
+        }
+    } else {
+        let placeholder = Rect::from_min_size(origin, Vec2::new(page_w * scale, page_h * scale));
+        painter.rect_filled(placeholder, 2.0, theme::PANEL);
+        painter.rect_stroke(
+            placeholder,
+            2.0,
+            Stroke::new(1.0, theme::BORDER_FAINT),
+            StrokeKind::Inside,
         );
-        draw_page_caption(
-            painter.clone(),
-            origin,
-            page,
-            "RECTO",
-            Some(&document.signature_boundary_label(page.signature)),
+        painter.text(
+            placeholder.center(),
+            Align2::CENTER_CENTER,
+            "BLANK RECTO",
+            FontId::proportional(11.0),
+            theme::FAINT,
         );
     }
 }
@@ -1208,5 +1382,36 @@ fn page_label(page: &TypesetPage) -> &'static str {
         PageKind::Body => "body",
         PageKind::Colophon => "colophon",
         PageKind::Blank => "blank",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editing_title_updates_the_markdown_heading() {
+        let mut chapter = Chapter::new(1, "Old Title");
+        chapter.markdown = "## Old Title\n\nBody text.\n".to_string();
+        set_chapter_title(&mut chapter, "New Title".to_string());
+        assert!(chapter.markdown.starts_with("## New Title\n"));
+        refresh_chapter_from_markdown(&mut chapter);
+        assert_eq!(chapter.title, "New Title");
+    }
+
+    #[test]
+    fn even_page_counts_expose_the_final_verso() {
+        assert_eq!(max_spread_right(16), 17);
+        assert_eq!(max_spread_right(17), 17);
+        assert_eq!(max_spread_right(0), 1);
+    }
+
+    #[test]
+    fn editing_title_adds_a_heading_when_missing() {
+        let mut chapter = Chapter::new(1, "Old Title");
+        chapter.markdown = "Body only.\n".to_string();
+        set_chapter_title(&mut chapter, "New Title".to_string());
+        assert!(chapter.markdown.starts_with("# New Title\n\n"));
+        assert_eq!(chapter.title, "New Title");
     }
 }

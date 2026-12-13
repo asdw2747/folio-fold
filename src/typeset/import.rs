@@ -165,11 +165,14 @@ fn collect_epub_block(
         Node::Text(text) => {
             let normalized = normalize_inline(text.text.as_ref());
             if !normalized.is_empty() && blocks.is_empty() {
-                blocks.push(Block::Paragraph(vec![InlineRun {
+                let runs = normalize_run_spacing(vec![InlineRun {
                     text: normalized,
                     italic,
                     bold,
-                }]));
+                }]);
+                if !runs.is_empty() {
+                    blocks.push(Block::Paragraph(runs));
+                }
             }
         }
         Node::Element(_) => {
@@ -294,7 +297,7 @@ fn is_block_element(name: &str) -> bool {
 fn collect_inline(element: ElementRef<'_>, italic: bool, bold: bool) -> Vec<InlineRun> {
     let mut runs = Vec::new();
     collect_inline_children(element, italic, bold, &mut runs, 0);
-    merge_runs(runs)
+    normalize_run_spacing(runs)
 }
 
 fn collect_inline_children(
@@ -343,18 +346,104 @@ fn collect_inline_children(
     }
 }
 
+/// Collapse internal whitespace while preserving the presence of leading and
+/// trailing whitespace. Inline nodes rely on those edge spaces to keep
+/// `stood <em>The Nightcap</em>` from becoming `stood*The Nightcap*`.
 fn normalize_inline(text: &str) -> String {
+    let leading = text.chars().next().is_some_and(char::is_whitespace);
+    let trailing = text.chars().last().is_some_and(char::is_whitespace);
+    let core = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if core.is_empty() {
+        if leading || trailing {
+            " ".to_string()
+        } else {
+            String::new()
+        }
+    } else {
+        let mut output = String::with_capacity(core.len() + 2);
+        if leading {
+            output.push(' ');
+        }
+        output.push_str(&core);
+        if trailing {
+            output.push(' ');
+        }
+        output
+    }
+}
+
+/// Move spaces at the edges of styled runs into plain runs, collapse duplicate
+/// boundary spaces, and trim the paragraph's outer whitespace.
+fn normalize_run_spacing(runs: Vec<InlineRun>) -> Vec<InlineRun> {
+    let mut expanded = Vec::new();
+    for run in runs {
+        if run.text.is_empty() {
+            continue;
+        }
+        let leading = run.text.chars().next().is_some_and(char::is_whitespace);
+        let trailing = run.text.chars().last().is_some_and(char::is_whitespace);
+        let core = run.text.trim_matches(char::is_whitespace);
+        if leading {
+            expanded.push(InlineRun::plain(" "));
+        }
+        if !core.is_empty() {
+            expanded.push(InlineRun {
+                text: core.to_string(),
+                italic: run.italic,
+                bold: run.bold,
+            });
+        }
+        if trailing {
+            expanded.push(InlineRun::plain(" "));
+        }
+    }
+
+    let mut merged = merge_runs(expanded);
+    for run in &mut merged {
+        run.text = collapse_spaces(&run.text);
+    }
+    let mut output: Vec<InlineRun> = Vec::new();
+    for mut run in merged.drain(..) {
+        if let Some(previous) = output.last_mut() {
+            if previous.text.ends_with(' ') && run.text.starts_with(' ') {
+                run.text.remove(0);
+            }
+        }
+        if !run.text.is_empty() {
+            output.push(run);
+        }
+    }
+    while let Some(first) = output.first_mut() {
+        first.text = first.text.trim_start_matches(' ').to_string();
+        if first.text.is_empty() {
+            output.remove(0);
+        } else {
+            break;
+        }
+    }
+    while let Some(last) = output.last_mut() {
+        last.text = last.text.trim_end_matches(' ').to_string();
+        if last.text.is_empty() {
+            output.pop();
+        } else {
+            break;
+        }
+    }
+    output
+}
+
+fn collapse_spaces(text: &str) -> String {
     let mut output = String::with_capacity(text.len());
-    let mut pending_space = false;
+    let mut previous_space = false;
     for character in text.chars() {
         if character.is_whitespace() {
-            pending_space = !output.is_empty();
-        } else {
-            if pending_space {
+            if !previous_space {
                 output.push(' ');
-                pending_space = false;
+                previous_space = true;
             }
+        } else {
             output.push(character);
+            previous_space = false;
         }
     }
     output
@@ -664,7 +753,11 @@ fn flush_markdown_block(
     blockquote_depth: u32,
     list_item_depth: u32,
 ) {
-    let merged = merge_runs(std::mem::take(runs));
+    let mut merged = merge_runs(std::mem::take(runs));
+    if list_item_depth > 0 && !merged.iter().any(|run| run.text.starts_with("• ")) {
+        merged.insert(0, InlineRun::plain("• "));
+    }
+    let merged = normalize_run_spacing(merged);
     let text = runs_text(&merged);
     if text.trim().is_empty() {
         return;
@@ -672,10 +765,6 @@ fn flush_markdown_block(
     if heading_level.is_none() && list_item_depth == 0 && is_scene_break(&text) {
         blocks.push(Block::SceneBreak);
         return;
-    }
-    let mut merged = merged;
-    if list_item_depth > 0 && !merged.iter().any(|run| run.text.starts_with("• ")) {
-        merged.insert(0, InlineRun::plain("• "));
     }
     if let Some(level) = heading_level {
         blocks.push(Block::Heading {
@@ -881,7 +970,7 @@ pub fn blocks_to_markdown(blocks: &[Block]) -> String {
 
 fn runs_to_markdown(runs: &[InlineRun]) -> String {
     let mut output = String::new();
-    for run in runs {
+    for run in normalize_run_spacing(runs.to_vec()) {
         let mut text = run.text.replace('*', "\\*");
         if run.bold && run.italic {
             text = format!("***{text}***");
@@ -923,6 +1012,27 @@ mod tests {
             .blocks
             .iter()
             .any(|block| matches!(block, Block::Heading { .. })));
+    }
+
+    #[test]
+    fn epub_inline_emphasis_keeps_boundary_spaces() {
+        let html = r#"<html><body><p>She stood <em>The Nightcap</em> on the table.</p><p>She stood <em> The Nightcap</em> on the table.</p><p><em>Leading</em> and <strong>bold</strong> text.</p></body></html>"#;
+        let (_, blocks) = parse_xhtml(html);
+        let markdown = blocks_to_markdown(&blocks);
+        assert!(markdown.contains("She stood *The Nightcap* on the table."));
+        assert!(!markdown.contains("stood*The Nightcap*"));
+        assert!(markdown.contains("*Leading* and **bold** text."));
+        assert!(!markdown.contains("stood  *The Nightcap*"));
+    }
+
+    #[test]
+    fn markdown_import_keeps_spaces_around_emphasis() {
+        let result = import_markdown("Hello *world* and **friends**.", "Book".to_string());
+        let text = match &result.manuscript.chapters[0].blocks[0] {
+            Block::Paragraph(runs) => runs_text(runs),
+            other => panic!("expected paragraph, got {other:?}"),
+        };
+        assert_eq!(text, "Hello world and friends.");
     }
 
     #[test]

@@ -41,7 +41,7 @@ The Linux and static-CRT Windows executables are single-file, self-contained bin
   - signature-aware padding to whole signatures and blank flyleaves.
 - **Live verso/recto spread** with exact shaped text, trim/margin/baseline guides, signature badges, page navigation, zoom/pan, and fit reset.
 - **Vector interior PDF export** with a `MediaBox` and `TrimBox` at the selected trim size, embedded Type0/CID fonts, ToUnicode maps, and document metadata.
-- **Project files** (`*.folio`) persist the manuscript, front matter, colophon, typeset settings, cover metadata, and active workspace.
+- **Project files** (`*.folio`) persist the manuscript, front matter, colophon, typeset settings, full Cover & Case settings, cover artwork paths, imposition settings, and active workspace.
 - **Automatic Cover & Case sync** of title, subtitle, author, trim size, leaf count, signature count, and a millimetre spine model: `(total_pages / 2) × paper_thickness_mm + swell_mm`.
 
 ### Imposition modes
@@ -193,7 +193,7 @@ cargo build --release
 The result is:
 
 ```text
-dist/FolioFold-1.3.0-x86_64.AppImage
+dist/FolioFold-1.3.1-x86_64.AppImage
 ```
 
 The AppImage bundles the executable, desktop entry, application icon, license, third-party notices, and license texts. It requires a Linux system with X11 or Wayland plus OpenGL, and the glibc version of the build host.

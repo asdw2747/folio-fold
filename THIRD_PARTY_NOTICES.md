@@ -1,10 +1,10 @@
 # Third-Party Notices
 
-**FolioFold 1.3.0** is released under the MIT License, copyright © 2026 Prisma Chill. See [`LICENSE`](LICENSE).
+**FolioFold 1.3.1** is released under the MIT License, copyright © 2026 Prisma Chill. See [`LICENSE`](LICENSE).
 
 FolioFold is a native Rust desktop application. It statically links the Rust crates listed below and bundles the default egui font set, the Ubuntu Light spine-title face, plus the FolioFold application icon in the application binary. It does not invoke external PDF, image, or font tools; PDF parsing, page embedding, imposition, cover geometry, artwork decoding (including JPEG XL through `jxl-oxide`), spine typography (`ab_glyph`), and PDF/PNG writing are performed in-process.
 
-This table was generated from the resolved dependency graph in `Cargo.lock` (418 third-party packages, including platform-specific dependencies). Where a crate offers a choice of licenses, FolioFold relies on the permissive option unless a component is specifically noted below. Full license texts are in [`LICENSES/`](LICENSES/).
+This table was generated from the resolved dependency graph in `Cargo.lock` (424 third-party packages, including platform-specific dependencies). Where a crate offers a choice of licenses, FolioFold relies on the permissive option unless a component is specifically noted below. Full license texts are in [`LICENSES/`](LICENSES/).
 
 ## Rust crates
 
@@ -22,7 +22,7 @@ This table was generated from the resolved dependency graph in `Cargo.lock` (418
 | `android-activity` | 0.6.1 | MIT OR Apache-2.0 |  |
 | `android-properties` | 0.2.2 | MIT |  |
 | `anyhow` | 1.0.104 | MIT OR Apache-2.0 | yes |
-| `arboard` | 3.7.0 | MIT OR Apache-2.0 |  |
+| `arboard` | 3.7.0 | MIT OR Apache-2.0 | yes |
 | `arrayvec` | 0.7.8 | MIT OR Apache-2.0 |  |
 | `as-raw-xcb-connection` | 1.0.1 | MIT OR Apache-2.0 |  |
 | `atomic-waker` | 1.1.2 | Apache-2.0 OR MIT |  |
@@ -43,7 +43,9 @@ This table was generated from the resolved dependency graph in `Cargo.lock` (418
 | `byteorder-lite` | 0.1.0 | Unlicense OR MIT |  |
 | `bytes` | 1.12.1 | MIT |  |
 | `calloop` | 0.13.0 | MIT |  |
+| `calloop` | 0.14.5 | MIT |  |
 | `calloop-wayland-source` | 0.3.0 | MIT |  |
+| `calloop-wayland-source` | 0.4.2 | MIT |  |
 | `cbc` | 0.2.1 | MIT OR Apache-2.0 |  |
 | `cc` | 1.11.2 | MIT OR Apache-2.0 |  |
 | `cfg-if` | 1.0.5 | MIT OR Apache-2.0 |  |
@@ -315,6 +317,8 @@ This table was generated from the resolved dependency graph in `Cargo.lock` (418
 | `slotmap` | 1.1.1 | Zlib |  |
 | `smallvec` | 1.16.5 | MIT OR Apache-2.0 |  |
 | `smithay-client-toolkit` | 0.19.2 | MIT |  |
+| `smithay-client-toolkit` | 0.20.0 | MIT |  |
+| `smithay-clipboard` | 0.7.3 | MIT |  |
 | `smol_str` | 0.2.2 | MIT OR Apache-2.0 |  |
 | `smol_str` | 0.3.7 | MIT OR Apache-2.0 |  |
 | `stable_deref_trait` | 1.2.1 | MIT OR Apache-2.0 |  |
@@ -373,6 +377,8 @@ This table was generated from the resolved dependency graph in `Cargo.lock` (418
 | `wayland-csd-frame` | 0.3.0 | MIT |  |
 | `wayland-cursor` | 0.31.14 | MIT |  |
 | `wayland-protocols` | 0.32.13 | MIT |  |
+| `wayland-protocols-experimental` | 20250721.0.1 | MIT |  |
+| `wayland-protocols-misc` | 0.3.12 | MIT |  |
 | `wayland-protocols-plasma` | 0.3.12 | MIT |  |
 | `wayland-protocols-wlr` | 0.3.12 | MIT |  |
 | `wayland-scanner` | 0.31.11 | MIT |  |

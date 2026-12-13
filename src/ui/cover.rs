@@ -599,6 +599,7 @@ fn art_row(app: &mut FolioFoldApp, ui: &mut Ui, slot: ArtSlot) {
                         .clicked()
                     {
                         app.cover.clear_art(slot);
+                        app.mark_project_dirty();
                     }
                     if ui
                         .add(egui::Button::new(RichText::new("Choose…").size(8.5)))
@@ -611,6 +612,7 @@ fn art_row(app: &mut FolioFoldApp, ui: &mut Ui, slot: ArtSlot) {
                             .map(PathBuf::from);
                         app.cover
                             .open_art_dialog(slot, ui.ctx(), initial.as_deref());
+                        app.mark_project_dirty();
                     }
                 });
             });

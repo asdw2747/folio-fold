@@ -5,6 +5,8 @@
 //! placements. Page-order mathematics lives here so the PDF writer and the
 //! preview always agree.
 
+use serde::{Deserialize, Serialize};
+
 /// Signature sizes offered in the UI for multi-signature books, in pages.
 /// Each entry is an even number of leaves: `pages / 2`.
 pub const SIGNATURE_SIZES: [u32; 8] = [4, 8, 12, 16, 20, 24, 28, 32];
@@ -28,7 +30,7 @@ pub const fn sheets_from_pages(pages: u32) -> u32 {
 }
 
 /// How source pages are assembled into folded sheets.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub enum BindingMode {
     /// One nested saddle-stitch signature.
     #[default]
@@ -108,7 +110,7 @@ impl BindingMode {
 }
 
 /// Which edge a duplex printer uses to turn the sheet over.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub enum DuplexFlip {
     /// Tumble / short-edge: the back side is printed upright relative to the
     /// logical back layout.

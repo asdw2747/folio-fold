@@ -219,7 +219,13 @@ pub fn paginate(manuscript: &BookManuscript, settings: &TypesetSettings) -> Type
         page.signature = page.physical_index.saturating_sub(1) / signature_pages + 1;
     }
 
-    let mut warnings = Vec::new();
+    let mut warnings = engine.warnings.clone();
+    if settings.text_height_pt() < settings.line_height_pt() * 2.0 {
+        warnings.push(
+            "The margins leave less than two lines of text per page; pagination is forced and output may be clipped."
+                .to_string(),
+        );
+    }
     if manuscript
         .chapters
         .iter()
@@ -287,6 +293,7 @@ struct TextEngine<'a> {
     fonts: FontSystem,
     manuscript: &'a BookManuscript,
     settings: &'a TypesetSettings,
+    warnings: Vec<String>,
 }
 
 impl<'a> TextEngine<'a> {
@@ -295,6 +302,7 @@ impl<'a> TextEngine<'a> {
             fonts: fonts::font_system(),
             manuscript,
             settings,
+            warnings: Vec::new(),
         }
     }
 
@@ -870,13 +878,10 @@ impl<'a> TextEngine<'a> {
                 break;
             }
             let mut take = capacity.max(1);
-            if line_count - take == 1 && take >= 3 {
+            if line_count - take == 1 && take >= 2 && (take > 2 || first_line) {
                 take -= 1;
             }
-            if take == 0 {
-                continue;
-            }
-            if take == 1 && line_count > 2 && !first_line {
+            if take == 1 && line_count > 2 && !first_line && capacity > 1 {
                 if let Some(existing) = builder.take_for_break() {
                     self.finish_page(pages, existing, manuscript, settings);
                 }
@@ -958,6 +963,18 @@ impl<'a> TextEngine<'a> {
                     .get(glyph.start..glyph.end)
                     .map(str::to_string)
                     .unwrap_or_default();
+                if glyph.glyph_id == 0
+                    && !cluster.trim().is_empty()
+                    && !self
+                        .warnings
+                        .iter()
+                        .any(|warning| warning.contains("missing from"))
+                {
+                    self.warnings.push(
+                        "Some glyphs are missing from the bundled book fonts; PDF output may show blank glyphs."
+                            .to_string(),
+                    );
+                }
                 glyphs.push(RawGlyph {
                     start: glyph.start,
                     end: glyph.end,
@@ -1615,6 +1632,38 @@ mod tests {
         assert!(document.total_pages >= 8);
         assert_eq!(document.total_pages % 8, 0);
         assert_eq!(document.signature_count(), document.total_pages / 8);
+    }
+
+    #[test]
+    fn unsupported_glyphs_produce_a_warning() {
+        let mut manuscript = small_manuscript();
+        manuscript.chapters[0].blocks = vec![Block::plain_paragraph("😀😀")];
+        let document = paginate(&manuscript, &TypesetSettings::default());
+        assert!(document
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("missing from")));
+    }
+
+    #[test]
+    fn tiny_text_area_terminates_with_a_warning() {
+        let mut settings = TypesetSettings {
+            signature_padding: false,
+            ..TypesetSettings::default()
+        };
+        settings.trim = crate::typeset::TrimPreset::Custom;
+        settings.custom_width_mm = 80.0;
+        settings.custom_height_mm = 80.0;
+        settings.margin_top_mm = 45.0;
+        settings.margin_bottom_mm = 45.0;
+        settings.margin_inside_mm = 8.0;
+        settings.margin_outside_mm = 8.0;
+        let document = paginate(&small_manuscript(), &settings);
+        assert!(!document.pages.is_empty());
+        assert!(document
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("less than two lines")));
     }
 
     #[test]

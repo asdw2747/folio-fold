@@ -57,10 +57,14 @@ pub struct CoverStudio {
     pub pan: egui::Vec2,
     pub show_callouts: bool,
     pub last_export: Option<CoverExportReport>,
+    /// Title last auto-populated into the spine so a later typeset title change
+    /// can update it without overwriting a hand-edited spine title.
+    pub last_synced_title: String,
     pub exporting: bool,
     pub loading_art: Option<ArtSlot>,
     pub source_synced: bool,
     art_rx: Option<Receiver<ArtLoadResult>>,
+    pending_artwork: Vec<(ArtSlot, PathBuf)>,
     export_rx: Option<Receiver<Result<CoverExportReport, String>>>,
     pending_status: Option<String>,
     pending_logs: Vec<String>,
@@ -78,10 +82,12 @@ impl Default for CoverStudio {
             pan: egui::Vec2::ZERO,
             show_callouts: true,
             last_export: None,
+            last_synced_title: String::new(),
             exporting: false,
             loading_art: None,
             source_synced: false,
             art_rx: None,
+            pending_artwork: Vec::new(),
             export_rx: None,
             pending_status: None,
             pending_logs: Vec::new(),
@@ -109,6 +115,7 @@ impl CoverStudio {
 
     pub fn sync_from_source(&mut self, source: Option<&SourceInfo>, plan: &ImpositionPlan) {
         if !self.settings.sync_from_pdf {
+            self.source_synced = false;
             return;
         }
         let Some(source) = source else {
@@ -159,12 +166,34 @@ impl CoverStudio {
         self.settings.sheet_count = document.total_pages.div_ceil(2).max(1);
         self.settings.signature_count = document.signature_count().max(1);
         self.settings.spine_formula = SpineFormula::MillimeterSwell;
-        self.artwork.front_title = manuscript.title.clone();
-        self.artwork.front_subtitle = manuscript.subtitle.clone();
-        self.artwork.front_author = manuscript.author.clone();
-        if self.artwork.spine_text.text.trim().is_empty() && !manuscript.title.trim().is_empty() {
-            self.artwork.spine_text.text = manuscript.title.clone();
+        let front = &manuscript.front_matter;
+        let title = if !front.title.trim().is_empty() {
+            front.title.clone()
+        } else if !manuscript.title.trim().is_empty() {
+            manuscript.title.clone()
+        } else {
+            document.title.clone()
+        };
+        let subtitle = if !front.subtitle.trim().is_empty() {
+            front.subtitle.clone()
+        } else {
+            manuscript.subtitle.clone()
+        };
+        let author = if !front.author.trim().is_empty() {
+            front.author.clone()
+        } else {
+            manuscript.author.clone()
+        };
+        self.artwork.front_title = title.clone();
+        self.artwork.front_subtitle = subtitle;
+        self.artwork.front_author = author;
+        if !title.trim().is_empty()
+            && (self.artwork.spine_text.text.trim().is_empty()
+                || self.artwork.spine_text.text == self.last_synced_title)
+        {
+            self.artwork.spine_text.text = title.clone();
         }
+        self.last_synced_title = title;
         self.source_synced = true;
         self.pending_status = Some(format!(
             "Typeset synced: {:.1} x {:.1} mm trim · {} pages · {} leaves · spine {:.2} mm",
@@ -174,6 +203,24 @@ impl CoverStudio {
             self.settings.sheet_count,
             self.settings.spine_width_mm()
         ));
+    }
+
+    /// Restore cover artwork paths from a project. The images are loaded one
+    /// at a time through the normal asynchronous cover-art loader.
+    pub fn queue_artwork(&mut self, front: Option<PathBuf>, back: Option<PathBuf>) {
+        self.art_rx = None;
+        self.loading_art = None;
+        self.pending_artwork.clear();
+        self.artwork.front = None;
+        self.artwork.back = None;
+        self.front_texture = None;
+        self.back_texture = None;
+        if let Some(path) = back {
+            self.pending_artwork.push((ArtSlot::Back, path));
+        }
+        if let Some(path) = front {
+            self.pending_artwork.push((ArtSlot::Front, path));
+        }
     }
 
     pub fn on_source_cleared(&mut self) {
@@ -428,6 +475,12 @@ impl CoverStudio {
             }
             Some(Err(TryRecvError::Empty)) | None => {}
         }
+
+        if self.loading_art.is_none() {
+            if let Some((slot, path)) = self.pending_artwork.pop() {
+                self.start_load_art(slot, path, context);
+            }
+        }
     }
 }
 
@@ -491,6 +544,31 @@ mod tests {
         let expected = f64::from(studio.settings.sheet_count) * studio.settings.caliper_mm()
             + studio.settings.swell_mm;
         assert!((studio.settings.spine_width_mm() - expected).abs() < 1e-9);
+    }
+
+    #[test]
+    fn typeset_sync_updates_an_auto_spine_title_but_preserves_manual_text() {
+        use crate::typeset::{layout, BookManuscript, TypesetSettings};
+        let mut manuscript = BookManuscript::blank();
+        manuscript.title = "Old Title".to_string();
+        manuscript.front_matter.title = manuscript.title.clone();
+        let mut studio = CoverStudio::default();
+        let document = layout::paginate(&manuscript, &TypesetSettings::default());
+        studio.sync_from_typeset(&document, &manuscript);
+        assert_eq!(studio.artwork.spine_text.text, "Old Title");
+
+        manuscript.title = "New Title".to_string();
+        manuscript.front_matter.title = manuscript.title.clone();
+        let document = layout::paginate(&manuscript, &TypesetSettings::default());
+        studio.sync_from_typeset(&document, &manuscript);
+        assert_eq!(studio.artwork.spine_text.text, "New Title");
+
+        studio.artwork.spine_text.text = "Hand-set Spine".to_string();
+        manuscript.title = "Third Title".to_string();
+        manuscript.front_matter.title = manuscript.title.clone();
+        let document = layout::paginate(&manuscript, &TypesetSettings::default());
+        studio.sync_from_typeset(&document, &manuscript);
+        assert_eq!(studio.artwork.spine_text.text, "Hand-set Spine");
     }
 
     #[test]

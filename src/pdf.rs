@@ -87,7 +87,9 @@ impl SourceInfo {
         let document = Document::load_mem(&bytes)
             .with_context(|| "Could not inspect the generated interior PDF.")?;
         let cleaned = sanitized_base_name(virtual_name);
-        let mut path = PathBuf::from(cleaned);
+        let mut path = std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(cleaned);
         path.set_extension("pdf");
         Self::from_document(&document, path, Some(title), None, Some(Arc::new(bytes)))
     }

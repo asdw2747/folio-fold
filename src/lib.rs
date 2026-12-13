@@ -1,4 +1,5 @@
 pub mod app;
+pub mod clipboard;
 pub mod cover_art;
 pub mod cover_calc;
 pub mod cover_export;

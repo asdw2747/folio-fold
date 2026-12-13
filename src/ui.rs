@@ -187,7 +187,7 @@ pub fn header(app: &mut FolioFoldApp, ui: &mut egui::Ui) {
                 && app.cover.loading_art.is_none()
                 && !app.loading;
             let enabled = if typeset_mode {
-                !app.typeset_exporting
+                !app.typeset_exporting && !app.typeset_handoff_pending
             } else if cover_mode {
                 cover_ready
             } else {
@@ -333,6 +333,7 @@ pub fn status_bar(app: &mut FolioFoldApp, ui: &mut egui::Ui) {
             || app.exporting
             || app.exporting_signatures
             || app.typeset_exporting
+            || app.typeset.is_repaginating()
             || app.cover.is_busy()
         {
             ui.add(egui::Spinner::new().size(12.0).color(theme::ACCENT));

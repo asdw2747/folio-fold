@@ -13,13 +13,15 @@
 //! cloth_width = case_width + 2 * turn_in
 //! ```
 
+use serde::{Deserialize, Serialize};
+
 use crate::layout::PT_PER_MM;
 
 /// Pixels per metre for a 300 DPI raster (300 / 0.0254 = 11811.02...).
 pub const PX_PER_METER_300_DPI: u32 = 11_811;
 pub const DPI_300: f64 = 300.0;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub enum CoverStyle {
     #[default]
     Softcover,
@@ -51,7 +53,7 @@ impl CoverStyle {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub enum TextPaper {
     #[default]
     Bond20ShortGrain,
@@ -96,7 +98,7 @@ impl TextPaper {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub enum BoardPreset {
     #[default]
     Pt60,
@@ -124,7 +126,7 @@ impl BoardPreset {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub enum TemplateSheet {
     #[default]
     TabloidLandscape,
@@ -161,7 +163,7 @@ impl TemplateSheet {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub enum SpineFormula {
     /// Existing standalone formula: leaves × caliper × (1 + swell%).
     #[default]
@@ -179,7 +181,7 @@ impl SpineFormula {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct CoverSettings {
     pub style: CoverStyle,
     pub sync_from_pdf: bool,

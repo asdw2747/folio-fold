@@ -5,11 +5,13 @@
 //! the last active workspace. Cover artwork paths are intentionally referenced
 //! rather than copied; the typeset manuscript itself is always stored.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::app::Settings;
+use crate::cover_calc::CoverSettings;
 use crate::typeset::{BookManuscript, TypesetSettings};
 
 pub const PROJECT_FORMAT_VERSION: u32 = 1;
@@ -23,7 +25,14 @@ pub enum ProjectWorkspace {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct ProjectCover {
+    /// Full cover configuration. Older project files that predate this field
+    /// fall back to the individually persisted fields below.
+    pub settings: Option<CoverSettings>,
+    pub front_art: Option<PathBuf>,
+    pub back_art: Option<PathBuf>,
+    pub spine_title_padding_mm: f64,
     pub trim_width_mm: f64,
     pub trim_height_mm: f64,
     pub sheet_count: u32,
@@ -48,6 +57,8 @@ pub struct FolioProject {
     pub format_version: u32,
     pub manuscript: BookManuscript,
     pub typeset: TypesetSettings,
+    #[serde(default)]
+    pub imposition: Option<Settings>,
     pub workspace: ProjectWorkspace,
     pub cover: ProjectCover,
     #[serde(default)]
@@ -62,6 +73,7 @@ impl FolioProject {
             format_version: PROJECT_FORMAT_VERSION,
             manuscript,
             typeset,
+            imposition: None,
             workspace: ProjectWorkspace::Typeset,
             cover: ProjectCover::default(),
             source_path: None,
@@ -109,6 +121,7 @@ pub fn load(path: &Path) -> Result<FolioProject> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cover_calc::{BoardPreset, CoverSettings, CoverStyle, TemplateSheet, TextPaper};
 
     #[test]
     fn project_round_trip_keeps_manuscript_and_settings() {
@@ -121,6 +134,17 @@ mod tests {
         };
         let mut project = FolioProject::new(manuscript, settings);
         project.cover.front_title = "Round Trip".to_string();
+        project.cover.settings = Some(CoverSettings {
+            style: CoverStyle::Hardcover,
+            paper: TextPaper::Bond24,
+            board: BoardPreset::Pt80,
+            template_sheet: TemplateSheet::LetterPortrait,
+            ..CoverSettings::default()
+        });
+        project.cover.front_art = Some(PathBuf::from("front.png"));
+        project.cover.back_art = Some(PathBuf::from("back.png"));
+        project.cover.spine_title_padding_mm = 3.25;
+        project.imposition = Some(crate::app::Settings::default());
         let directory = tempfile::tempdir().expect("temp dir");
         let path = directory.path().join("book.folio");
         save(&path, &project).expect("save");
@@ -128,5 +152,14 @@ mod tests {
         assert_eq!(loaded.manuscript.title, "Round Trip");
         assert!(loaded.typeset.drop_cap);
         assert_eq!(loaded.cover.front_title, "Round Trip");
+        let cover = loaded.cover.settings.expect("cover settings");
+        assert_eq!(cover.style, CoverStyle::Hardcover);
+        assert_eq!(cover.paper, TextPaper::Bond24);
+        assert_eq!(cover.board, BoardPreset::Pt80);
+        assert_eq!(cover.template_sheet, TemplateSheet::LetterPortrait);
+        assert_eq!(loaded.cover.front_art, Some(PathBuf::from("front.png")));
+        assert_eq!(loaded.cover.back_art, Some(PathBuf::from("back.png")));
+        assert!((loaded.cover.spine_title_padding_mm - 3.25).abs() < 1e-9);
+        assert!(loaded.imposition.is_some());
     }
 }

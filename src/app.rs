@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use eframe::egui;
+use serde::{Deserialize, Serialize};
 
 use crate::cover_studio::CoverStudio;
 use crate::impose::{build_plan, BindingMode, DuplexFlip, ImpositionPlan, Side};
@@ -75,7 +76,7 @@ impl BookImportKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Settings {
     pub mode: BindingMode,
     pub signature_pages: u32,
@@ -175,6 +176,7 @@ pub struct FolioFoldApp {
     pub cover: CoverStudio,
     pub typeset: TypesetStudio,
     pub typeset_exporting: bool,
+    pub typeset_handoff_pending: bool,
     pub project_path: Option<PathBuf>,
     pub project_dirty: bool,
     pub selected_sheet: usize,
@@ -194,6 +196,7 @@ pub struct FolioFoldApp {
     export_rx: Option<Receiver<Result<ExportReport, String>>>,
     signature_export_rx: Option<Receiver<Result<SignatureExportReport, String>>>,
     typeset_export_rx: Option<Receiver<Result<(PathBuf, u64), String>>>,
+    typeset_handoff_rx: Option<Receiver<Result<SourceInfo, String>>>,
 }
 
 impl FolioFoldApp {
@@ -221,6 +224,7 @@ impl FolioFoldApp {
             cover: CoverStudio::default(),
             typeset: TypesetStudio::default(),
             typeset_exporting: false,
+            typeset_handoff_pending: false,
             project_path: None,
             project_dirty: false,
             selected_sheet: 0,
@@ -241,6 +245,7 @@ impl FolioFoldApp {
             export_rx: None,
             signature_export_rx: None,
             typeset_export_rx: None,
+            typeset_handoff_rx: None,
         };
         app.push_log(format!("FolioFold {} ready", env!("CARGO_PKG_VERSION")));
         if let Some(path) = startup_paths.first() {
@@ -292,7 +297,11 @@ impl FolioFoldApp {
                     .as_ref()
                     .is_some_and(|source| source.bytes.is_some())
                 {
-                    self.apply_typeset_cover_sync();
+                    if self.cover.settings.sync_from_pdf {
+                        self.apply_typeset_cover_sync();
+                    } else {
+                        self.cover.source_synced = false;
+                    }
                 } else {
                     self.cover
                         .sync_from_source(self.source.as_ref(), &self.plan);
@@ -330,16 +339,19 @@ impl FolioFoldApp {
         self.project_dirty = true;
     }
 
+    fn cancel_typeset_handoff(&mut self) {
+        self.typeset_handoff_rx = None;
+        self.typeset_handoff_pending = false;
+    }
+
     pub fn new_typeset_book(&mut self) {
-        self.typeset = TypesetStudio::default();
-        self.project_path = None;
-        self.project_dirty = true;
-        self.workspace = WorkspaceMode::TypesetStudio;
+        self.new_project();
         self.set_status("New blank Typeset Studio book.");
         self.push_log("Created a new typeset manuscript.");
     }
 
     pub fn new_project(&mut self) {
+        self.cancel_typeset_handoff();
         self.typeset = TypesetStudio::default();
         self.source = None;
         self.source_sizes.clear();
@@ -377,6 +389,7 @@ impl FolioFoldApp {
         let result = std::panic::catch_unwind(|| crate::typeset::import::import_path(&path));
         match result {
             Ok(Ok(import)) => {
+                self.cancel_typeset_handoff();
                 self.typeset.manuscript = import.manuscript;
                 self.typeset.selected_chapter = 0;
                 self.typeset.spread_right = 1;
@@ -402,6 +415,7 @@ impl FolioFoldApp {
                 for warning in import.warnings {
                     self.push_log(warning);
                 }
+                self.project_path = None;
                 self.project_dirty = true;
             }
             Ok(Err(error)) => {
@@ -419,54 +433,36 @@ impl FolioFoldApp {
     }
 
     pub fn send_typeset_to_imposition(&mut self) {
-        if self.typeset.controller.is_dirty() {
+        if self.typeset_handoff_pending {
+            return;
+        }
+        if self.typeset.controller.is_dirty() || self.typeset.is_repaginating() {
             self.typeset.repaginate();
         }
-        let manuscript = &self.typeset.manuscript;
-        let settings = &self.typeset.settings;
-        let document = &self.typeset.document;
+        let manuscript = self.typeset.manuscript.clone();
+        let settings = self.typeset.settings.clone();
+        let document = self.typeset.document.clone();
+        let pages = document.total_pages;
         let title = if manuscript.title.trim().is_empty() {
             "Typeset Interior".to_string()
         } else {
             manuscript.title.clone()
         };
-        match write_interior_pdf(manuscript, document, settings) {
-            Ok(bytes) => {
-                let pages = document.total_pages;
-                match crate::pdf::SourceInfo::from_pdf_bytes(bytes, title.clone(), &title) {
-                    Ok(source) => {
-                        self.source_sizes = source.page_sizes();
-                        let page_count = source.page_count();
-                        self.source = Some(source);
-                        self.selected_sheet = 0;
-                        self.selection = None;
-                        self.zoom = 1.0;
-                        self.pan = egui::Vec2::ZERO;
-                        self.rebuild_plan();
-                        self.apply_typeset_cover_sync();
-                        self.workspace = WorkspaceMode::TextBlockImposition;
-                        self.set_status(format!(
-                            "Typeset interior sent to imposition · {pages} pages · {} physical sheets",
-                            self.plan.sheets.len()
-                        ));
-                        self.push_log(format!(
-                            "Handed {page_count} typeset pages to imposition in memory"
-                        ));
-                    }
-                    Err(error) => {
-                        let message = format!("{error:#}");
-                        self.set_status(format!("Could not hand off typeset PDF: {message}"));
-                        show_error_dialog("FolioFold — Typeset Handoff", &message);
-                    }
-                }
-            }
-            Err(error) => {
-                let message = format!("{error:#}");
-                self.set_status(format!("Interior PDF failed: {message}"));
-                self.push_log(format!("Interior PDF failed: {message}"));
-                show_error_dialog("FolioFold — Interior PDF", &message);
-            }
-        }
+        let (tx, rx) = mpsc::channel();
+        let context = self.ctx.clone();
+        std::thread::spawn(move || {
+            let result = write_interior_pdf(&manuscript, &document, &settings)
+                .and_then(|bytes| {
+                    crate::pdf::SourceInfo::from_pdf_bytes(bytes, title.clone(), &title)
+                })
+                .map_err(|error| format!("{error:#}"));
+            let _ = tx.send(result);
+            context.request_repaint();
+        });
+        self.typeset_handoff_rx = Some(rx);
+        self.typeset_handoff_pending = true;
+        self.set_status(format!("Building the {pages}-page typeset interior…"));
+        self.push_log("Preparing in-memory typeset handoff.");
     }
 
     pub fn start_typeset_export_dialog(&mut self) {
@@ -501,7 +497,7 @@ impl FolioFoldApp {
         if self.typeset_exporting {
             return;
         }
-        if self.typeset.controller.is_dirty() {
+        if self.typeset.controller.is_dirty() || self.typeset.is_repaginating() {
             self.typeset.repaginate();
         }
         let manuscript = self.typeset.manuscript.clone();
@@ -528,12 +524,27 @@ impl FolioFoldApp {
             self.typeset.manuscript.clone(),
             self.typeset.settings.clone(),
         );
+        project.imposition = Some(self.settings.clone());
         project.workspace = match self.workspace {
             WorkspaceMode::TypesetStudio => ProjectWorkspace::Typeset,
             WorkspaceMode::TextBlockImposition => ProjectWorkspace::Imposition,
             WorkspaceMode::CoverCaseStudio => ProjectWorkspace::Cover,
         };
         project.cover = ProjectCover {
+            settings: Some(self.cover.settings.clone()),
+            front_art: self
+                .cover
+                .artwork
+                .front
+                .as_ref()
+                .map(|image| image.path.clone()),
+            back_art: self
+                .cover
+                .artwork
+                .back
+                .as_ref()
+                .map(|image| image.path.clone()),
+            spine_title_padding_mm: self.cover.artwork.spine_text.padding_mm,
             trim_width_mm: self.cover.settings.trim_width_mm,
             trim_height_mm: self.cover.settings.trim_height_mm,
             sheet_count: self.cover.settings.sheet_count,
@@ -631,45 +642,72 @@ impl FolioFoldApp {
     pub fn load_project_path(&mut self, path: PathBuf) {
         match project::load(&path) {
             Ok(project) => {
+                self.cancel_typeset_handoff();
+                self.source = None;
+                self.source_sizes.clear();
+                self.selection = None;
+                self.selected_sheet = 0;
+                self.zoom = 1.0;
+                self.pan = egui::Vec2::ZERO;
                 self.typeset.manuscript = project.manuscript;
                 self.typeset.settings = project.typeset;
+                if let Some(imposition) = project.imposition.clone() {
+                    self.settings = imposition;
+                    self.rebuild_plan();
+                }
                 self.typeset.selected_chapter = project
                     .selected_chapter
                     .min(self.typeset.manuscript.chapters.len().saturating_sub(1));
                 self.typeset.spread_right = 1;
                 self.typeset.controller.mark_dirty();
                 self.typeset.repaginate();
-                self.cover.settings.trim_width_mm = project.cover.trim_width_mm;
-                self.cover.settings.trim_height_mm = project.cover.trim_height_mm;
-                self.cover.settings.sheet_count = project.cover.sheet_count.max(1);
-                self.cover.settings.signature_count = project.cover.signature_count.max(1);
-                self.cover.settings.spine_formula = if project.cover.millimeter_spine {
-                    crate::cover_calc::SpineFormula::MillimeterSwell
+                let cover = project.cover;
+                if let Some(settings) = cover.settings.clone() {
+                    self.cover.settings = settings;
                 } else {
-                    crate::cover_calc::SpineFormula::PercentSwell
+                    self.cover.settings = crate::cover_calc::CoverSettings {
+                        trim_width_mm: cover.trim_width_mm,
+                        trim_height_mm: cover.trim_height_mm,
+                        sheet_count: cover.sheet_count.max(1),
+                        signature_count: cover.signature_count.max(1),
+                        spine_formula: if cover.millimeter_spine {
+                            crate::cover_calc::SpineFormula::MillimeterSwell
+                        } else {
+                            crate::cover_calc::SpineFormula::PercentSwell
+                        },
+                        swell_mm: cover.swell_mm,
+                        swell_percent: cover.swell_percent,
+                        sync_from_pdf: cover.sync_from_pdf,
+                        ..crate::cover_calc::CoverSettings::default()
+                    };
+                }
+                let synced_title = if cover.front_title.trim().is_empty() {
+                    cover.spine_title.clone()
+                } else {
+                    cover.front_title.clone()
                 };
-                self.cover.settings.swell_mm = project.cover.swell_mm;
-                self.cover.settings.swell_percent = project.cover.swell_percent;
-                self.cover.settings.sync_from_pdf = project.cover.sync_from_pdf;
-                self.cover.artwork.spine_text.text = project.cover.spine_title;
-                self.cover.artwork.spine_text.size_mm = project.cover.spine_title_size_mm;
-                self.cover.artwork.spine_text.color = project.cover.spine_title_color;
-                self.cover.artwork.spine_text.direction = if project.cover.spine_title_bottom_to_top
-                {
+                self.cover.artwork.spine_text.text = cover.spine_title;
+                self.cover.artwork.spine_text.size_mm = cover.spine_title_size_mm;
+                self.cover.artwork.spine_text.color = cover.spine_title_color;
+                self.cover.artwork.spine_text.padding_mm = cover.spine_title_padding_mm;
+                self.cover.artwork.spine_text.direction = if cover.spine_title_bottom_to_top {
                     crate::cover_art::SpineTextDirection::BottomToTop
                 } else {
                     crate::cover_art::SpineTextDirection::TopToBottom
                 };
-                self.cover.artwork.spine_text.alignment =
-                    match project.cover.spine_title_alignment.as_str() {
-                        "Start" => crate::cover_art::SpineTextAlign::Start,
-                        "End" => crate::cover_art::SpineTextAlign::End,
-                        _ => crate::cover_art::SpineTextAlign::Center,
-                    };
-                self.cover.artwork.background = project.cover.background;
-                self.cover.artwork.front_title = project.cover.front_title;
-                self.cover.artwork.front_subtitle = project.cover.front_subtitle;
-                self.cover.artwork.front_author = project.cover.front_author;
+                self.cover.artwork.spine_text.alignment = match cover.spine_title_alignment.as_str()
+                {
+                    "Start" => crate::cover_art::SpineTextAlign::Start,
+                    "End" => crate::cover_art::SpineTextAlign::End,
+                    _ => crate::cover_art::SpineTextAlign::Center,
+                };
+                self.cover.artwork.background = cover.background;
+                self.cover.artwork.front_title = cover.front_title.clone();
+                self.cover.artwork.front_subtitle = cover.front_subtitle;
+                self.cover.artwork.front_author = cover.front_author;
+                self.cover.last_synced_title = synced_title;
+                self.cover.queue_artwork(cover.front_art, cover.back_art);
+                self.ctx.request_repaint();
                 self.workspace = match project.workspace {
                     ProjectWorkspace::Typeset => WorkspaceMode::TypesetStudio,
                     ProjectWorkspace::Imposition => WorkspaceMode::TextBlockImposition,
@@ -686,13 +724,29 @@ impl FolioFoldApp {
                         &self.typeset.settings,
                     ) {
                         let title = self.typeset.manuscript.title.clone();
-                        if let Ok(source) =
-                            crate::pdf::SourceInfo::from_pdf_bytes(bytes, title.clone(), &title)
-                        {
-                            self.source_sizes = source.page_sizes();
-                            self.source = Some(source);
-                            self.rebuild_plan();
+                        match crate::pdf::SourceInfo::from_pdf_bytes(bytes, title.clone(), &title) {
+                            Ok(source) => {
+                                self.source_sizes = source.page_sizes();
+                                self.source = Some(source);
+                                self.rebuild_plan();
+                            }
+                            Err(error) => {
+                                let message = format!(
+                                    "Project interior PDF could not be handed to imposition: {error:#}"
+                                );
+                                self.push_log(message.clone());
+                                self.set_status(message);
+                            }
                         }
+                    } else if let Err(error) = write_interior_pdf(
+                        &self.typeset.manuscript,
+                        &self.typeset.document,
+                        &self.typeset.settings,
+                    ) {
+                        let message =
+                            format!("Project interior PDF could not be regenerated: {error:#}");
+                        self.push_log(message.clone());
+                        self.set_status(message);
                     }
                 }
                 self.set_status(format!(
@@ -804,6 +858,7 @@ impl FolioFoldApp {
     }
 
     pub fn start_load(&mut self, path: PathBuf) {
+        self.cancel_typeset_handoff();
         if self.loading {
             self.set_status("A PDF is already loading.");
             return;
@@ -836,6 +891,7 @@ impl FolioFoldApp {
     }
 
     pub fn clear_source(&mut self) {
+        self.cancel_typeset_handoff();
         self.source = None;
         self.source_sizes.clear();
         self.selection = None;
@@ -1264,6 +1320,47 @@ impl FolioFoldApp {
             }
             Some(Err(TryRecvError::Empty)) | None => {}
         }
+
+        let handoff_result = self.typeset_handoff_rx.as_ref().map(Receiver::try_recv);
+        match handoff_result {
+            Some(Ok(Ok(source))) => {
+                self.typeset_handoff_rx = None;
+                self.typeset_handoff_pending = false;
+                let pages = source.page_count();
+                self.source_sizes = source.page_sizes();
+                self.source = Some(source);
+                self.selected_sheet = 0;
+                self.selection = None;
+                self.zoom = 1.0;
+                self.pan = egui::Vec2::ZERO;
+                self.rebuild_plan();
+                if self.cover.settings.sync_from_pdf {
+                    self.apply_typeset_cover_sync();
+                }
+                self.workspace = WorkspaceMode::TextBlockImposition;
+                self.project_dirty = true;
+                self.set_status(format!(
+                    "Typeset interior sent to imposition · {pages} pages · {} physical sheets",
+                    self.plan.sheets.len()
+                ));
+                self.push_log(format!(
+                    "Handed {pages} typeset pages to imposition in memory"
+                ));
+            }
+            Some(Ok(Err(error))) => {
+                self.typeset_handoff_rx = None;
+                self.typeset_handoff_pending = false;
+                self.set_status(format!("Typeset handoff failed: {error}"));
+                self.push_log(format!("Typeset handoff failed: {error}"));
+                show_error_dialog("FolioFold — Typeset Handoff", &error);
+            }
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.typeset_handoff_rx = None;
+                self.typeset_handoff_pending = false;
+                self.set_status("The typeset handoff worker stopped unexpectedly.");
+            }
+            Some(Err(TryRecvError::Empty)) | None => {}
+        }
     }
 
     fn handle_os_drop(&mut self, ctx: &egui::Context) {
@@ -1317,6 +1414,7 @@ impl FolioFoldApp {
 impl eframe::App for FolioFoldApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        crate::clipboard::synthesize_paste_event(&ctx);
         self.typeset.tick();
         self.poll_workers();
         self.handle_os_drop(&ctx);
@@ -1327,6 +1425,8 @@ impl eframe::App for FolioFoldApp {
         egui::Panel::top("folio-fold-workspace")
             .exact_size(44.0)
             .show(ui, |ui| crate::ui::workspace_bar(self, ui));
+        let cover_before = (self.workspace == WorkspaceMode::CoverCaseStudio)
+            .then(|| cover_project_snapshot(&self.cover));
         let before = self.settings.clone();
         egui::Panel::bottom("folio-fold-status")
             .exact_size(30.0)
@@ -1360,19 +1460,46 @@ impl eframe::App for FolioFoldApp {
             ctx.request_repaint();
         }
 
+        if let Some(before) = cover_before {
+            if before != cover_project_snapshot(&self.cover) {
+                self.project_dirty = true;
+            }
+        }
         crate::ui::drag_overlay(&ctx, self.workspace);
         if self.loading
             || self.exporting
             || self.exporting_signatures
             || self.typeset_exporting
+            || self.typeset_handoff_pending
+            || self.typeset.is_repaginating()
             || self.cover.is_busy()
         {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
-        if self.typeset.controller.is_dirty() {
+        if self.typeset.controller.is_dirty() || self.typeset.is_repaginating() {
             ctx.request_repaint_after(Duration::from_millis(120));
         }
     }
+}
+
+fn cover_project_snapshot(
+    cover: &CoverStudio,
+) -> (
+    crate::cover_calc::CoverSettings,
+    crate::cover_art::SpineTextStyle,
+    [u8; 3],
+    String,
+    String,
+    String,
+) {
+    (
+        cover.settings.clone(),
+        cover.artwork.spine_text.clone(),
+        cover.artwork.background,
+        cover.artwork.front_title.clone(),
+        cover.artwork.front_subtitle.clone(),
+        cover.artwork.front_author.clone(),
+    )
 }
 
 pub fn show_error_dialog(title: &str, message: &str) {

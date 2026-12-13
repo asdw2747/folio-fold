@@ -5,12 +5,14 @@
 //! draw time, so the geometry here is the single source of truth for both the
 //! preview and the exported PDF.
 
+use serde::{Deserialize, Serialize};
+
 use crate::impose::{BindingMode, ImpositionPlan, PhysicalSheet, Side};
 
 pub const PT_PER_MM: f64 = 72.0 / 25.4;
 pub const MM_PER_INCH: f64 = 25.4;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Unit {
     #[default]
     Millimeters,
@@ -77,7 +79,7 @@ impl Unit {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub enum PaperPreset {
     #[default]
     Letter,
@@ -147,7 +149,7 @@ impl PaperPreset {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Orientation {
     #[default]
     Landscape,
@@ -170,7 +172,7 @@ impl Orientation {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ScaleMode {
     #[default]
     Fit,
