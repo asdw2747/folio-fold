@@ -6,12 +6,13 @@ use egui::{
 };
 
 use crate::app::FolioFoldApp;
-use crate::cover_art::{artwork_panel, SpineTextAlign, SpineTextDirection};
+use crate::cover_art::{artwork_panel, SpineTextAlign, SpineTextDirection, SPINE_FONT_NAME};
 use crate::cover_calc::{
-    BoardPreset, CoverGeometry, CoverStyle, LineKind, PointMm, RectMm, TemplateSheet, TextPaper,
-    DPI_300,
+    BoardPreset, CoverGeometry, CoverStyle, LineKind, PointMm, PrintSheet, RectMm, TemplateSheet,
+    TextPaper, DPI_300,
 };
 use crate::cover_export::CoverExportKind;
+use crate::cover_marks;
 use crate::cover_studio::ArtSlot;
 use crate::theme;
 
@@ -808,6 +809,39 @@ fn export_card(app: &mut FolioFoldApp, ui: &mut Ui) {
                 app.cover.settings.template_sheet = sheet;
             });
         });
+        ui.add_space(4.0);
+        ui.checkbox(
+            &mut app.cover.settings.include_trim_marks,
+            RichText::new("Include Trim & Score Marks").size(9.0),
+        );
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Print PDF page")
+                    .size(9.0)
+                    .color(theme::MUTED),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let mut sheet = app.cover.settings.print_sheet;
+                egui::ComboBox::from_id_salt("cover-print-sheet")
+                    .selected_text(sheet.label())
+                    .width(178.0)
+                    .show_ui(ui, |ui| {
+                        for preset in PrintSheet::ALL {
+                            ui.selectable_value(&mut sheet, preset, preset.label());
+                        }
+                    });
+                app.cover.settings.print_sheet = sheet;
+            });
+        });
+        if app.cover.settings.include_trim_marks {
+            ui.label(
+                RichText::new(
+                    "Crop, spine, and hinge marks print in the white margin. The PNG stays unmarked.",
+                )
+                .size(8.0)
+                .color(theme::FAINT),
+            );
+        }
         let geometry = app.cover.geometry().ok();
         let template_pages = app.cover.template_pages();
         let (pixel_width, pixel_height) = geometry
@@ -1098,14 +1132,22 @@ pub fn canvas(app: &mut FolioFoldApp, ui: &mut Ui) {
     };
     let full_width = geometry.full_width_mm as f32;
     let full_height = geometry.full_height_mm as f32;
+    let show_marks = app.cover.settings.include_trim_marks && app.cover.preview_trim_marks;
+    let mark_margin = if show_marks {
+        cover_marks::MARK_MARGIN_MM as f32
+    } else {
+        0.0
+    };
+    let page_width = full_width + mark_margin * 2.0;
+    let page_height = full_height + mark_margin * 2.0;
     let inset = 76.0f32;
-    let fit = ((canvas.width() - inset * 2.0).max(40.0) / full_width)
-        .min((canvas.height() - inset * 2.0).max(40.0) / full_height)
+    let fit = ((canvas.width() - inset * 2.0).max(40.0) / page_width)
+        .min((canvas.height() - inset * 2.0).max(40.0) / page_height)
         .max(0.01);
     let scale = fit * app.cover.zoom;
     let origin = Pos2::new(
-        canvas.center().x - full_width * scale * 0.5 + app.cover.pan.x,
-        canvas.center().y - full_height * scale * 0.5 + app.cover.pan.y,
+        canvas.center().x - page_width * scale * 0.5 + mark_margin * scale + app.cover.pan.x,
+        canvas.center().y - page_height * scale * 0.5 + mark_margin * scale + app.cover.pan.y,
     );
     let view = CoverView { origin, scale };
     let stock_color = Color32::from_rgb(
@@ -1113,18 +1155,33 @@ pub fn canvas(app: &mut FolioFoldApp, ui: &mut Ui) {
         app.cover.artwork.background[1],
         app.cover.artwork.background[2],
     );
-    let paper_fill = if geometry.style == CoverStyle::Softcover {
-        theme::PAPER
-    } else {
-        stock_color
-    };
+    if show_marks {
+        let sheet = view.rect(RectMm::new(
+            -f64::from(mark_margin),
+            -f64::from(mark_margin),
+            f64::from(page_width),
+            f64::from(page_height),
+        ));
+        painter.rect_filled(
+            sheet.translate(Vec2::new(3.0, 5.0)),
+            4,
+            Color32::from_rgba_unmultiplied(0, 0, 0, 75),
+        );
+        painter.rect_filled(sheet, 4, Color32::from_rgb(247, 245, 240));
+        painter.rect_stroke(
+            sheet,
+            4,
+            Stroke::new(1.0, theme::BORDER_FAINT),
+            StrokeKind::Inside,
+        );
+    }
     let paper = view.rect(geometry.full_rect());
     painter.rect_filled(
         paper.translate(Vec2::new(4.0, 7.0)),
         4,
         Color32::from_rgba_unmultiplied(0, 0, 0, 90),
     );
-    painter.rect_filled(paper, 3, paper_fill);
+    painter.rect_filled(paper, 3, stock_color);
     painter.rect_stroke(
         paper,
         3,
@@ -1133,12 +1190,14 @@ pub fn canvas(app: &mut FolioFoldApp, ui: &mut Ui) {
     );
 
     let label_ink = panel_label_ink(geometry.style, app.cover.artwork.background);
-    draw_panel_tints(&painter, &geometry, &view, stock_color);
     draw_art(app, &painter, &geometry, &view, ArtSlot::Back, true);
     draw_art(app, &painter, &geometry, &view, ArtSlot::Front, false);
     draw_guides(&painter, &geometry, &view);
     draw_panel_labels(app, &painter, &geometry, &view, label_ink);
     draw_spine_text_preview(app, &painter, &geometry, &view);
+    if show_marks {
+        draw_trim_marks_preview(&painter, &geometry, &app.cover.settings, &view);
+    }
     if app.cover.show_callouts {
         draw_dimensions(&painter, &geometry, &view, &paper);
     }
@@ -1222,6 +1281,14 @@ fn canvas_header(app: &mut FolioFoldApp, ui: &mut Ui) {
                 &mut app.cover.show_callouts,
                 RichText::new("Dimensions").size(9.0),
             );
+            ui.add_enabled(
+                app.cover.settings.include_trim_marks,
+                egui::Checkbox::new(
+                    &mut app.cover.preview_trim_marks,
+                    RichText::new("Trim + score").size(9.0),
+                ),
+            )
+            .on_hover_text("Preview Trim & Score Marks");
         });
     });
 }
@@ -1245,41 +1312,6 @@ impl CoverView {
             self.point(PointMm::new(rect.x, rect.y)),
             self.point(PointMm::new(rect.right(), rect.bottom())),
         )
-    }
-}
-
-fn draw_panel_tints(
-    painter: &egui::Painter,
-    geometry: &CoverGeometry,
-    view: &CoverView,
-    stock_color: Color32,
-) {
-    match geometry.style {
-        CoverStyle::Softcover => {
-            painter.rect_filled(view.rect(geometry.spine_panel), 0, theme::PAPER_SHADE);
-            painter.rect_filled(
-                view.rect(geometry.back_panel),
-                0,
-                Color32::from_rgba_unmultiplied(255, 255, 255, 25),
-            );
-            painter.rect_filled(
-                view.rect(geometry.front_panel),
-                0,
-                Color32::from_rgba_unmultiplied(255, 255, 255, 25),
-            );
-        }
-        CoverStyle::Hardcover => {
-            painter.rect_filled(
-                view.rect(geometry.case_rect),
-                0,
-                stock_color.linear_multiply(0.94),
-            );
-            painter.rect_filled(
-                view.rect(geometry.spine_panel),
-                0,
-                stock_color.linear_multiply(0.86),
-            );
-        }
     }
 }
 
@@ -1323,6 +1355,23 @@ fn draw_art(
             FontId::proportional(8.0),
             Color32::from_rgba_unmultiplied(88, 102, 122, 180),
         );
+    }
+}
+
+fn draw_trim_marks_preview(
+    painter: &egui::Painter,
+    geometry: &CoverGeometry,
+    settings: &crate::cover_calc::CoverSettings,
+    view: &CoverView,
+) {
+    let color = Color32::from_rgb(
+        cover_marks::MARK_COLOR_RGB[0],
+        cover_marks::MARK_COLOR_RGB[1],
+        cover_marks::MARK_COLOR_RGB[2],
+    );
+    let stroke = Stroke::new(1.0, color);
+    for mark in cover_marks::mark_segments(geometry, settings) {
+        painter.line_segment([view.point(mark.a), view.point(mark.b)], stroke);
     }
 }
 
@@ -1545,7 +1594,8 @@ fn draw_spine_text_preview(
     }
     let mut font_px = (style.size_mm as f32 * view.scale).clamp(5.0, 220.0);
     let color = Color32::from_rgb(style.color[0], style.color[1], style.color[2]);
-    let mut galley = painter.layout_no_wrap(text.to_string(), FontId::proportional(font_px), color);
+    let spine_font = |size: f32| FontId::new(size, egui::FontFamily::Name(SPINE_FONT_NAME.into()));
+    let mut galley = painter.layout_no_wrap(text.to_string(), spine_font(font_px), color);
     let padding = style.padding_mm as f32 * view.scale;
     let available_width = (panel.width() * 0.92).max(1.0);
     let available_height = (panel.height() - padding * 2.0).max(1.0);
@@ -1555,7 +1605,7 @@ fn draw_spine_text_preview(
         .min(1.0);
     if fit < 1.0 {
         font_px = (font_px * fit).max(4.0);
-        galley = painter.layout_no_wrap(text.to_string(), FontId::proportional(font_px), color);
+        galley = painter.layout_no_wrap(text.to_string(), spine_font(font_px), color);
         text_size = galley.size();
     }
     let visual_height = text_size.x;

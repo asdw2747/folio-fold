@@ -272,6 +272,21 @@ pub fn install_egui_fonts(ctx: &egui::Context) {
             vec![key.clone()],
         );
     }
+
+    // The cover rasterizer uses the bundled Ubuntu Light face for spine
+    // typography. Register the same face for the blueprint preview so the
+    // on-screen spine title and the exported raster agree.
+    let spine_key = crate::cover_art::SPINE_FONT_NAME.to_string();
+    definitions.font_data.insert(
+        spine_key.clone(),
+        Arc::new(egui::FontData::from_owned(
+            epaint_default_fonts::UBUNTU_LIGHT.to_vec(),
+        )),
+    );
+    definitions.families.insert(
+        egui::FontFamily::Name(spine_key.clone().into()),
+        vec![spine_key],
+    );
     // Make the embedded faces available as fallbacks for ordinary egui text
     // (labels, menus, the Markdown editor) as well as the dedicated page
     // families used by the spread.

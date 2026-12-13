@@ -86,7 +86,8 @@ The Linux and static-CRT Windows executables are single-file, self-contained bin
 - **Print exports**:
   - **1:1 Cutting & Scoring Template PDF** with registration marks, solid cut lines, dashed score/fold lines, border guides, and a cut-dimension footer.
   - Automatic tiling across US Letter or US Tabloid sheets, with configurable margin and overlap, when the unfolded case is larger than one sheet.
-  - **Print-Ready Cover / Jacket PDF** at the exact flat cover size.
+  - **Print-Ready Cover / Jacket PDF** at the flat cover size, optionally placed on US Letter or US Legal portrait sheets with automatic 90° rotation.
+  - Optional **Trim & Score Marks** in the white margin outside the bleed: corner crop pairs, spine score ticks, center spine alignment ticks, hardcover hinge/spine ticks, and 45° board-corner miter guides.
   - **300 DPI PNG** with a `pHYs` chunk of `11811 px/m`, suitable for direct cardstock or cover-wrap printing.
   - Atomic output replacement and background cover rendering.
 
@@ -193,7 +194,7 @@ cargo build --release
 The result is:
 
 ```text
-dist/FolioFold-1.3.1-x86_64.AppImage
+dist/FolioFold-1.3.2-x86_64.AppImage
 ```
 
 The AppImage bundles the executable, desktop entry, application icon, license, third-party notices, and license texts. It requires a Linux system with X11 or Wayland plus OpenGL, and the glibc version of the build host.

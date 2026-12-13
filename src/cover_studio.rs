@@ -56,6 +56,7 @@ pub struct CoverStudio {
     pub zoom: f32,
     pub pan: egui::Vec2,
     pub show_callouts: bool,
+    pub preview_trim_marks: bool,
     pub last_export: Option<CoverExportReport>,
     /// Title last auto-populated into the spine so a later typeset title change
     /// can update it without overwriting a hand-edited spine title.
@@ -81,6 +82,7 @@ impl Default for CoverStudio {
             zoom: 1.0,
             pan: egui::Vec2::ZERO,
             show_callouts: true,
+            preview_trim_marks: true,
             last_export: None,
             last_synced_title: String::new(),
             exporting: false,
@@ -370,7 +372,9 @@ impl CoverStudio {
         std::thread::spawn(move || {
             let result = match kind {
                 CoverExportKind::TemplatePdf => export_template_pdf(&geometry, &settings, &output),
-                CoverExportKind::PrintPdf => export_print_pdf(&geometry, &artwork, &output),
+                CoverExportKind::PrintPdf => {
+                    export_print_pdf(&geometry, &artwork, &settings, &output)
+                }
                 CoverExportKind::Png300 => export_print_png(&geometry, &artwork, &output),
             }
             .map_err(|error| format!("{error:#}"));

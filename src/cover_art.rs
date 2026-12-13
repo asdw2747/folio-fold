@@ -19,6 +19,9 @@ const MAX_IMAGE_FILE_BYTES: u64 = 256 * 1024 * 1024;
 const PREVIEW_DIMENSION: u32 = 2048;
 const MAX_RASTER_PIXELS: u64 = 160_000_000;
 
+/// egui family name for the same Ubuntu Light face used by the raster exporter.
+pub const SPINE_FONT_NAME: &str = "FolioFold Spine";
+
 #[derive(Clone)]
 pub struct DecodedImage {
     pub path: PathBuf,

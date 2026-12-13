@@ -139,6 +139,8 @@ mod tests {
             paper: TextPaper::Bond24,
             board: BoardPreset::Pt80,
             template_sheet: TemplateSheet::LetterPortrait,
+            print_sheet: crate::cover_calc::PrintSheet::LegalPortrait,
+            include_trim_marks: false,
             ..CoverSettings::default()
         });
         project.cover.front_art = Some(PathBuf::from("front.png"));
@@ -157,6 +159,11 @@ mod tests {
         assert_eq!(cover.paper, TextPaper::Bond24);
         assert_eq!(cover.board, BoardPreset::Pt80);
         assert_eq!(cover.template_sheet, TemplateSheet::LetterPortrait);
+        assert_eq!(
+            cover.print_sheet,
+            crate::cover_calc::PrintSheet::LegalPortrait
+        );
+        assert!(!cover.include_trim_marks);
         assert_eq!(loaded.cover.front_art, Some(PathBuf::from("front.png")));
         assert_eq!(loaded.cover.back_art, Some(PathBuf::from("back.png")));
         assert!((loaded.cover.spine_title_padding_mm - 3.25).abs() < 1e-9);

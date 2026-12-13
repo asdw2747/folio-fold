@@ -12,8 +12,11 @@ use lopdf::{dictionary, Dictionary, Document, Object, Stream};
 
 use crate::cover_art::{render_cover_raster, CoverArtwork, RasterImage};
 use crate::cover_calc::{
-    mm_to_pt, CoverGeometry, CoverSettings, CoverStyle, LineMm, RectMm, DPI_300,
-    PX_PER_METER_300_DPI,
+    mm_to_pt, CoverGeometry, CoverSettings, CoverStyle, LineMm, PointMm, PrintSheet, RectMm,
+    DPI_300, PX_PER_METER_300_DPI,
+};
+use crate::cover_marks::{
+    mark_segments, MarkSegment, MARK_COLOR_RGB, MARK_MARGIN_MM, MARK_STROKE_PT,
 };
 use crate::layout::PT_PER_MM;
 
@@ -53,6 +56,21 @@ pub struct CoverExportReport {
     pub pixel_size: Option<(u32, u32)>,
     pub bytes: u64,
     pub duration_ms: u128,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PrintPageLayout {
+    pub page_width_mm: f64,
+    pub page_height_mm: f64,
+    pub cover_x_mm: f64,
+    pub cover_y_mm: f64,
+    pub rotated_90: bool,
+}
+
+impl PrintPageLayout {
+    pub fn is_sheet(&self, settings: &CoverSettings) -> bool {
+        settings.print_sheet != PrintSheet::CoverSize
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -236,13 +254,18 @@ pub fn export_template_pdf(
 pub fn export_print_pdf(
     geometry: &CoverGeometry,
     artwork: &CoverArtwork,
+    settings: &CoverSettings,
     path: &Path,
 ) -> Result<CoverExportReport> {
     let started = Instant::now();
-    validate_print_page_size(geometry)?;
+    let layout = print_page_layout(geometry, settings)?;
+    validate_print_page_size(geometry, &layout)?;
     let raster = render_cover_raster(geometry, artwork, DPI_300)?;
     let pixel_size = (raster.width, raster.height);
-    let bytes = save_document(build_print_document(geometry, raster)?, path)?;
+    let bytes = save_document(
+        build_print_document(geometry, raster, settings, layout)?,
+        path,
+    )?;
     Ok(CoverExportReport {
         path: path.to_path_buf(),
         kind: CoverExportKind::PrintPdf,
@@ -276,25 +299,83 @@ pub fn export_print_png(
     })
 }
 
-fn validate_print_page_size(geometry: &CoverGeometry) -> Result<()> {
-    let width_pt = mm_to_pt(geometry.full_width_mm);
-    let height_pt = mm_to_pt(geometry.full_height_mm);
+pub fn print_page_layout(
+    geometry: &CoverGeometry,
+    settings: &CoverSettings,
+) -> Result<PrintPageLayout> {
+    if let Some((sheet_width, sheet_height)) = settings.print_sheet.size_mm() {
+        let fits_unrotated = geometry.full_width_mm <= sheet_width + 0.01
+            && geometry.full_height_mm <= sheet_height + 0.01;
+        let fits_rotated = geometry.full_height_mm <= sheet_width + 0.01
+            && geometry.full_width_mm <= sheet_height + 0.01;
+        let rotated_90 = !fits_unrotated && fits_rotated;
+        if !fits_unrotated && !fits_rotated {
+            bail!(
+                "The {:.1} x {:.1} mm cover does not fit {} without scaling. Choose Cover size or a larger print page.",
+                geometry.full_width_mm,
+                geometry.full_height_mm,
+                settings.print_sheet.label()
+            );
+        }
+        let (used_width, used_height) = if rotated_90 {
+            (geometry.full_height_mm, geometry.full_width_mm)
+        } else {
+            (geometry.full_width_mm, geometry.full_height_mm)
+        };
+        return Ok(PrintPageLayout {
+            page_width_mm: sheet_width,
+            page_height_mm: sheet_height,
+            cover_x_mm: (sheet_width - used_width) * 0.5,
+            cover_y_mm: (sheet_height - used_height) * 0.5,
+            rotated_90,
+        });
+    }
+
+    let margin = if settings.include_trim_marks {
+        MARK_MARGIN_MM
+    } else {
+        0.0
+    };
+    Ok(PrintPageLayout {
+        page_width_mm: geometry.full_width_mm + margin * 2.0,
+        page_height_mm: geometry.full_height_mm + margin * 2.0,
+        cover_x_mm: margin,
+        cover_y_mm: margin,
+        rotated_90: false,
+    })
+}
+
+fn validate_print_page_size(geometry: &CoverGeometry, layout: &PrintPageLayout) -> Result<()> {
+    let width_pt = mm_to_pt(layout.page_width_mm);
+    let height_pt = mm_to_pt(layout.page_height_mm);
     if width_pt > 14_400.0 || height_pt > 14_400.0 {
         bail!(
-            "The cover is {:.1} x {:.1} mm, which exceeds the 200 inch PDF page limit. \
-             Use the tiled cutting template instead.",
-            geometry.full_width_mm,
-            geometry.full_height_mm
+            "The print page is {:.1} x {:.1} mm, which exceeds the 200 inch PDF page limit. \
+             Choose a smaller print page or the tiled cutting template.",
+            layout.page_width_mm,
+            layout.page_height_mm
         );
+    }
+    let (used_width, used_height) = if layout.rotated_90 {
+        (geometry.full_height_mm, geometry.full_width_mm)
+    } else {
+        (geometry.full_width_mm, geometry.full_height_mm)
+    };
+    if layout.page_width_mm < used_width - 0.01 || layout.page_height_mm < used_height - 0.01 {
+        bail!("The print page is smaller than the cover.");
     }
     Ok(())
 }
 
-fn build_print_document(geometry: &CoverGeometry, raster: RasterImage) -> Result<Document> {
+fn build_print_document(
+    geometry: &CoverGeometry,
+    raster: RasterImage,
+    settings: &CoverSettings,
+    layout: PrintPageLayout,
+) -> Result<Document> {
     let mut document = Document::with_version("1.4");
-    let width_pt = mm_to_pt(geometry.full_width_mm);
-    let height_pt = mm_to_pt(geometry.full_height_mm);
-    validate_print_page_size(geometry)?;
+    let page_width_pt = mm_to_pt(layout.page_width_mm);
+    let page_height_pt = mm_to_pt(layout.page_height_mm);
     let mut image_stream = Stream::new(
         dictionary! {
             "Type" => "XObject",
@@ -308,11 +389,37 @@ fn build_print_document(geometry: &CoverGeometry, raster: RasterImage) -> Result
     );
     image_stream.compress()?;
     let image_id = document.add_object(Object::Stream(image_stream));
-    let content = format!(
-        "q\n{} 0 0 {} 0 0 cm\n/Im0 Do\nQ\n",
-        number(width_pt),
-        number(height_pt)
+    let cover_width_pt = mm_to_pt(geometry.full_width_mm);
+    let cover_height_pt = mm_to_pt(geometry.full_height_mm);
+    let cover_x_pt = mm_to_pt(layout.cover_x_mm);
+    let cover_y_pt = mm_to_pt(layout.cover_y_mm);
+    let mut content = String::new();
+    let _ = writeln!(
+        content,
+        "1 1 1 rg 0 0 {} {} re f",
+        number(page_width_pt),
+        number(page_height_pt)
     );
+    if layout.rotated_90 {
+        let _ = writeln!(
+            content,
+            "q\n0 {} {} 0 {} {} cm\n/Im0 Do\nQ",
+            number(-cover_width_pt),
+            number(cover_height_pt),
+            number(cover_x_pt),
+            number(page_height_pt - cover_y_pt)
+        );
+    } else {
+        let _ = writeln!(
+            content,
+            "q\n{} 0 0 {} {} {} cm\n/Im0 Do\nQ",
+            number(cover_width_pt),
+            number(cover_height_pt),
+            number(cover_x_pt),
+            number(page_height_pt - cover_y_pt - cover_height_pt)
+        );
+    }
+    append_marks(&mut content, geometry, settings, layout, page_height_pt)?;
     let mut content_stream = Stream::new(Dictionary::new(), content.into_bytes());
     content_stream.compress()?;
     let content_id = document.add_object(Object::Stream(content_stream));
@@ -320,7 +427,7 @@ fn build_print_document(geometry: &CoverGeometry, raster: RasterImage) -> Result
     let page_id = document.add_object(dictionary! {
         "Type" => "Page",
         "Parent" => Object::Reference(pages_id),
-        "MediaBox" => object_array(&[0.0, 0.0, width_pt, height_pt]),
+        "MediaBox" => object_array(&[0.0, 0.0, page_width_pt, page_height_pt]),
         "Resources" => dictionary! {
             "ProcSet" => Object::Array(vec![
                 Object::Name(b"PDF".to_vec()),
@@ -339,6 +446,108 @@ fn build_print_document(geometry: &CoverGeometry, raster: RasterImage) -> Result
         "FolioFold print-ready cover",
     );
     Ok(document)
+}
+
+fn append_marks(
+    content: &mut String,
+    geometry: &CoverGeometry,
+    settings: &CoverSettings,
+    layout: PrintPageLayout,
+    page_height_pt: f64,
+) -> Result<()> {
+    let segments = mark_segments(geometry, settings);
+    if segments.is_empty() {
+        return Ok(());
+    }
+    let _ = writeln!(
+        content,
+        "q\n{} w {:.4} {:.4} {:.4} RG",
+        number(MARK_STROKE_PT),
+        f64::from(MARK_COLOR_RGB[0]) / 255.0,
+        f64::from(MARK_COLOR_RGB[1]) / 255.0,
+        f64::from(MARK_COLOR_RGB[2]) / 255.0
+    );
+    for mark in segments {
+        let Some((a, b)) = clip_mark(mark, geometry, layout) else {
+            continue;
+        };
+        let _ = writeln!(
+            content,
+            "{} {} m {} {} l S",
+            number(mm_to_pt(a.x)),
+            number(page_height_pt - mm_to_pt(a.y)),
+            number(mm_to_pt(b.x)),
+            number(page_height_pt - mm_to_pt(b.y))
+        );
+    }
+    content.push_str("Q\n");
+    Ok(())
+}
+
+fn clip_mark(
+    mark: MarkSegment,
+    geometry: &CoverGeometry,
+    layout: PrintPageLayout,
+) -> Option<(PointMm, PointMm)> {
+    let a = local_to_page(mark.a, geometry, layout);
+    let b = local_to_page(mark.b, geometry, layout);
+    clip_segment_to_page(a, b, layout.page_width_mm, layout.page_height_mm)
+}
+
+fn local_to_page(point: PointMm, geometry: &CoverGeometry, layout: PrintPageLayout) -> PointMm {
+    if layout.rotated_90 {
+        PointMm::new(
+            layout.cover_x_mm + geometry.full_height_mm - point.y,
+            layout.cover_y_mm + point.x,
+        )
+    } else {
+        PointMm::new(layout.cover_x_mm + point.x, layout.cover_y_mm + point.y)
+    }
+}
+
+fn clip_segment_to_page(
+    a: PointMm,
+    b: PointMm,
+    width: f64,
+    height: f64,
+) -> Option<(PointMm, PointMm)> {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let mut t0 = 0.0;
+    let mut t1 = 1.0;
+    for (p, q) in [
+        (-dx, a.x),
+        (dx, width - a.x),
+        (-dy, a.y),
+        (dy, height - a.y),
+    ] {
+        if p.abs() < 1e-12 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return None;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return None;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    Some((
+        PointMm::new(a.x + dx * t0, a.y + dy * t0),
+        PointMm::new(a.x + dx * t1, a.y + dy * t1),
+    ))
 }
 
 fn finish_document(
@@ -1034,18 +1243,26 @@ mod tests {
     }
 
     #[test]
-    fn print_pdf_page_matches_full_cover_dimensions() {
-        let (_settings, geometry) = softcover();
+    fn print_pdf_page_adds_mark_margin_and_keeps_raster_300_dpi() {
+        let (settings, geometry) = softcover();
         let directory = tempfile::tempdir().expect("tempdir");
         let path = directory.path().join("cover.pdf");
-        let report = export_print_pdf(&geometry, &CoverArtwork::default(), &path).expect("pdf");
+        let report =
+            export_print_pdf(&geometry, &CoverArtwork::default(), &settings, &path).expect("pdf");
         assert_eq!(report.pages, 1);
         assert_eq!(report.pixel_size, Some(geometry.pixel_size_300()));
         let boxes = page_boxes(&path);
-        close(boxes[0][2], geometry.full_width_mm * PT_PER_MM);
-        close(boxes[0][3], geometry.full_height_mm * PT_PER_MM);
+        let margin = crate::cover_marks::MARK_MARGIN_MM;
+        close(
+            boxes[0][2],
+            (geometry.full_width_mm + margin * 2.0) * PT_PER_MM,
+        );
+        close(
+            boxes[0][3],
+            (geometry.full_height_mm + margin * 2.0) * PT_PER_MM,
+        );
         let pixel_size = report.pixel_size.expect("pixel size");
-        let effective_dpi = f64::from(pixel_size.0) / (boxes[0][2] / 72.0);
+        let effective_dpi = f64::from(pixel_size.0) / (geometry.full_width_mm * PT_PER_MM / 72.0);
         assert!((effective_dpi - 300.0).abs() < 0.5);
         let document = Document::load(&path).expect("load");
         let image = document.objects.values().find_map(|object| {
@@ -1070,6 +1287,80 @@ mod tests {
             image.dict.get(b"Height").unwrap().as_i64().unwrap(),
             i64::from(expected.1)
         );
+        let page_id = *document.get_pages().values().next().expect("page id");
+        let content = document.get_page_content(page_id);
+        let content = String::from_utf8_lossy(&content);
+        assert!(content.contains("0.250 w"));
+        assert!(content.contains("0.1333 0.1333 0.1333 RG"));
+    }
+
+    #[test]
+    fn print_pdf_without_marks_retains_exact_cover_page() {
+        let (mut settings, geometry) = softcover();
+        settings.include_trim_marks = false;
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("cover.pdf");
+        export_print_pdf(&geometry, &CoverArtwork::default(), &settings, &path).expect("pdf");
+        let boxes = page_boxes(&path);
+        close(boxes[0][2], geometry.full_width_mm * PT_PER_MM);
+        close(boxes[0][3], geometry.full_height_mm * PT_PER_MM);
+        let document = Document::load(&path).expect("load");
+        let page_id = *document.get_pages().values().next().expect("page id");
+        let content = document.get_page_content(page_id);
+        let content = String::from_utf8_lossy(&content);
+        assert!(!content.contains("0.250 w"));
+    }
+
+    #[test]
+    fn portrait_sheet_rotates_a_small_cover_to_fit() {
+        let settings = CoverSettings {
+            style: CoverStyle::Softcover,
+            trim_width_mm: 110.0,
+            trim_height_mm: 150.0,
+            sheet_count: 50,
+            swell_percent: 0.0,
+            print_sheet: crate::cover_calc::PrintSheet::LetterPortrait,
+            ..CoverSettings::default()
+        };
+        let geometry = settings.build_geometry().expect("geometry");
+        let layout = print_page_layout(&geometry, &settings).expect("layout");
+        assert!(layout.rotated_90);
+        close(layout.page_width_mm, 215.9);
+        close(layout.page_height_mm, 279.4);
+    }
+
+    #[test]
+    fn portrait_sheet_export_uses_a_rotated_image_matrix() {
+        let settings = CoverSettings {
+            style: CoverStyle::Softcover,
+            trim_width_mm: 110.0,
+            trim_height_mm: 150.0,
+            sheet_count: 50,
+            swell_percent: 0.0,
+            print_sheet: crate::cover_calc::PrintSheet::LetterPortrait,
+            ..CoverSettings::default()
+        };
+        let geometry = settings.build_geometry().expect("geometry");
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("rotated-cover.pdf");
+        export_print_pdf(&geometry, &CoverArtwork::default(), &settings, &path).expect("pdf");
+        let document = Document::load(&path).expect("load");
+        let page_id = *document.get_pages().values().next().expect("page id");
+        let content = document.get_page_content(page_id);
+        let content = String::from_utf8_lossy(&content);
+        assert!(content.contains("q\n0 -"));
+        let boxes = page_boxes(&path);
+        close(boxes[0][2], 215.9 * PT_PER_MM);
+        close(boxes[0][3], 279.4 * PT_PER_MM);
+    }
+
+    #[test]
+    fn page_clipping_crops_marks_outside_the_media_box() {
+        let clipped =
+            clip_segment_to_page(PointMm::new(-2.0, 5.0), PointMm::new(4.0, 5.0), 10.0, 10.0)
+                .expect("clipped");
+        close(clipped.0.x, 0.0);
+        close(clipped.1.x, 4.0);
     }
 
     #[test]

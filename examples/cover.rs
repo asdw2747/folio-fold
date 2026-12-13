@@ -44,7 +44,7 @@ fn main() {
     let png = directory.join("cover-300dpi.png");
     for result in [
         export_template_pdf(&geometry, &settings, &template),
-        export_print_pdf(&geometry, &artwork, &print),
+        export_print_pdf(&geometry, &artwork, &settings, &print),
         export_print_png(&geometry, &artwork, &png),
     ] {
         match result {

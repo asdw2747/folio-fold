@@ -164,6 +164,41 @@ impl TemplateSheet {
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum PrintSheet {
+    /// Exact cover size plus the white mark margin when marks are enabled.
+    #[default]
+    CoverSize,
+    LetterPortrait,
+    LegalPortrait,
+}
+
+impl PrintSheet {
+    pub const ALL: [Self; 3] = [Self::CoverSize, Self::LetterPortrait, Self::LegalPortrait];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::CoverSize => "Cover size",
+            Self::LetterPortrait => "US Letter · portrait",
+            Self::LegalPortrait => "US Legal · portrait",
+        }
+    }
+
+    /// Portrait sheet width and height in millimetres. `None` uses the cover
+    /// size plus the white mark margin.
+    pub const fn size_mm(self) -> Option<(f64, f64)> {
+        match self {
+            Self::CoverSize => None,
+            Self::LetterPortrait => Some((215.9, 279.4)),
+            Self::LegalPortrait => Some((215.9, 355.6)),
+        }
+    }
+}
+
+pub fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub enum SpineFormula {
     /// Existing standalone formula: leaves × caliper × (1 + swell%).
     #[default]
@@ -206,6 +241,10 @@ pub struct CoverSettings {
     pub template_sheet: TemplateSheet,
     pub template_margin_mm: f64,
     pub template_overlap_mm: f64,
+    #[serde(default)]
+    pub print_sheet: PrintSheet,
+    #[serde(default = "default_true")]
+    pub include_trim_marks: bool,
 }
 
 impl Default for CoverSettings {
@@ -234,6 +273,8 @@ impl Default for CoverSettings {
             template_sheet: TemplateSheet::TabloidLandscape,
             template_margin_mm: 10.0,
             template_overlap_mm: 10.0,
+            print_sheet: PrintSheet::CoverSize,
+            include_trim_marks: true,
         }
     }
 }
@@ -958,6 +999,18 @@ mod tests {
         assert_eq!(mm_to_px(100.0, DPI_300), 1181);
         assert_eq!(mm_to_px(0.0, DPI_300), 1);
         assert_eq!(PX_PER_METER_300_DPI, 11_811);
+    }
+
+    #[test]
+    fn older_cover_settings_default_to_marks_enabled_and_cover_size() {
+        let settings = CoverSettings::default();
+        let mut value = serde_json::to_value(&settings).expect("serialize");
+        let object = value.as_object_mut().expect("cover settings object");
+        object.remove("include_trim_marks");
+        object.remove("print_sheet");
+        let loaded: CoverSettings = serde_json::from_value(value).expect("deserialize");
+        assert!(loaded.include_trim_marks);
+        assert_eq!(loaded.print_sheet, PrintSheet::CoverSize);
     }
 
     #[test]
