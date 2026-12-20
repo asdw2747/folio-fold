@@ -133,14 +133,18 @@ pub enum TemplateSheet {
     TabloidPortrait,
     LetterLandscape,
     LetterPortrait,
+    LegalLandscape,
+    LegalPortrait,
 }
 
 impl TemplateSheet {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 6] = [
         Self::TabloidLandscape,
         Self::TabloidPortrait,
         Self::LetterLandscape,
         Self::LetterPortrait,
+        Self::LegalLandscape,
+        Self::LegalPortrait,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -149,6 +153,8 @@ impl TemplateSheet {
             Self::TabloidPortrait => "US Tabloid · portrait",
             Self::LetterLandscape => "US Letter · landscape",
             Self::LetterPortrait => "US Letter · portrait",
+            Self::LegalLandscape => "US Legal · landscape",
+            Self::LegalPortrait => "US Legal · portrait",
         }
     }
 
@@ -159,6 +165,8 @@ impl TemplateSheet {
             Self::TabloidPortrait => (279.4, 431.8),
             Self::LetterLandscape => (279.4, 215.9),
             Self::LetterPortrait => (215.9, 279.4),
+            Self::LegalLandscape => (355.6, 215.9),
+            Self::LegalPortrait => (215.9, 355.6),
         }
     }
 }
@@ -169,29 +177,79 @@ pub enum PrintSheet {
     #[default]
     CoverSize,
     LetterPortrait,
+    LetterLandscape,
     LegalPortrait,
+    LegalLandscape,
 }
 
 impl PrintSheet {
-    pub const ALL: [Self; 3] = [Self::CoverSize, Self::LetterPortrait, Self::LegalPortrait];
+    pub const ALL: [Self; 5] = [
+        Self::CoverSize,
+        Self::LetterPortrait,
+        Self::LetterLandscape,
+        Self::LegalPortrait,
+        Self::LegalLandscape,
+    ];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::CoverSize => "Cover size",
             Self::LetterPortrait => "US Letter · portrait",
+            Self::LetterLandscape => "US Letter · landscape",
             Self::LegalPortrait => "US Legal · portrait",
+            Self::LegalLandscape => "US Legal · landscape",
         }
     }
 
-    /// Portrait sheet width and height in millimetres. `None` uses the cover
-    /// size plus the white mark margin.
+    /// Sheet width and height in millimetres. `None` uses the cover size plus
+    /// the white mark margin.
     pub const fn size_mm(self) -> Option<(f64, f64)> {
         match self {
             Self::CoverSize => None,
             Self::LetterPortrait => Some((215.9, 279.4)),
+            Self::LetterLandscape => Some((279.4, 215.9)),
             Self::LegalPortrait => Some((215.9, 355.6)),
+            Self::LegalLandscape => Some((355.6, 215.9)),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum TextBlockMode {
+    #[default]
+    Calculated,
+    Measured,
+}
+
+impl TextBlockMode {
+    pub const ALL: [Self; 2] = [Self::Calculated, Self::Measured];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Calculated => "Calculated / Preset",
+            Self::Measured => "Measured Text Block",
+        }
+    }
+}
+
+fn default_measured_width() -> f64 {
+    148.0
+}
+
+fn default_measured_height() -> f64 {
+    210.0
+}
+
+fn default_measured_spine() -> f64 {
+    13.8
+}
+
+fn default_fore_edge_allowance() -> f64 {
+    1.5
+}
+
+fn default_spine_wrap_allowance() -> f64 {
+    0.4
 }
 
 pub fn default_true() -> bool {
@@ -224,6 +282,18 @@ pub struct CoverSettings {
     pub trim_height_mm: f64,
     pub sheet_count: u32,
     pub signature_count: u32,
+    #[serde(default)]
+    pub text_block_mode: TextBlockMode,
+    #[serde(default = "default_measured_width")]
+    pub measured_width_mm: f64,
+    #[serde(default = "default_measured_height")]
+    pub measured_height_mm: f64,
+    #[serde(default = "default_measured_spine")]
+    pub measured_spine_mm: f64,
+    #[serde(default = "default_fore_edge_allowance")]
+    pub fore_edge_allowance_mm: f64,
+    #[serde(default = "default_spine_wrap_allowance")]
+    pub spine_wrap_allowance_mm: f64,
     pub paper: TextPaper,
     pub custom_caliper_mm: f64,
     pub swell_percent: f64,
@@ -256,6 +326,12 @@ impl Default for CoverSettings {
             trim_height_mm: 210.0,
             sheet_count: 128,
             signature_count: 8,
+            text_block_mode: TextBlockMode::Calculated,
+            measured_width_mm: default_measured_width(),
+            measured_height_mm: default_measured_height(),
+            measured_spine_mm: default_measured_spine(),
+            fore_edge_allowance_mm: default_fore_edge_allowance(),
+            spine_wrap_allowance_mm: default_spine_wrap_allowance(),
             paper: TextPaper::Bond20ShortGrain,
             custom_caliper_mm: 0.10,
             swell_percent: 8.0,
@@ -286,6 +362,51 @@ impl CoverSettings {
 
     pub fn board_thickness_mm(&self) -> f64 {
         self.board.thickness_mm(self.custom_board_mm)
+    }
+
+    pub fn is_measured_block(&self) -> bool {
+        self.text_block_mode == TextBlockMode::Measured
+    }
+
+    /// Physical ruler measurements when Measured Text Block mode is active.
+    pub fn measured_block_mm(&self) -> Option<(f64, f64, f64)> {
+        self.is_measured_block().then_some((
+            self.measured_width_mm,
+            self.measured_height_mm,
+            self.measured_spine_mm,
+        ))
+    }
+
+    /// Cover-panel width used for the wrap layout.
+    pub fn effective_trim_width_mm(&self) -> f64 {
+        if !self.is_measured_block() {
+            self.trim_width_mm
+        } else if self.style == CoverStyle::Softcover {
+            self.measured_width_mm + self.fore_edge_allowance_mm
+        } else {
+            self.measured_width_mm
+        }
+    }
+
+    pub fn effective_trim_height_mm(&self) -> f64 {
+        if self.is_measured_block() {
+            self.measured_height_mm
+        } else {
+            self.trim_height_mm
+        }
+    }
+
+    /// Spine width used for geometry. In measured softcover mode this includes
+    /// the spine-fold wrap allowance; measured hardcover uses the physical
+    /// spine directly.
+    pub fn effective_spine_width_mm(&self) -> f64 {
+        if !self.is_measured_block() {
+            self.spine_width_mm()
+        } else if self.style == CoverStyle::Softcover {
+            self.measured_spine_mm + self.spine_wrap_allowance_mm
+        } else {
+            self.measured_spine_mm
+        }
     }
 
     /// Exact text-block spine width after sewing swell.
@@ -520,18 +641,37 @@ fn check_count(name: &str, value: u32, min: u32, max: u32) -> Result<(), String>
 }
 
 pub fn build_geometry(settings: &CoverSettings) -> Result<CoverGeometry, String> {
-    check_range("Trim width", settings.trim_width_mm, 20.0, 1000.0)?;
-    check_range("Trim height", settings.trim_height_mm, 20.0, 1000.0)?;
-    check_range("Caliper", settings.caliper_mm(), 0.02, 2.0)?;
-    check_range("Sewing swell", settings.swell_percent, 0.0, 100.0)?;
-    check_count("Sheet count", settings.sheet_count, 1, 10_000)?;
-    check_count("Signature count", settings.signature_count, 1, 1_000)?;
     check_range("Template margin", settings.template_margin_mm, 3.0, 40.0)?;
     check_range("Template overlap", settings.template_overlap_mm, 0.0, 80.0)?;
 
-    let spine = settings.spine_width_mm();
+    if settings.is_measured_block() {
+        check_range("Measured width", settings.measured_width_mm, 10.0, 1000.0)?;
+        check_range("Measured height", settings.measured_height_mm, 10.0, 1000.0)?;
+        check_range("Measured spine", settings.measured_spine_mm, 0.1, 200.0)?;
+        check_range(
+            "Fore-edge allowance",
+            settings.fore_edge_allowance_mm,
+            0.0,
+            3.0,
+        )?;
+        check_range(
+            "Spine wrap allowance",
+            settings.spine_wrap_allowance_mm,
+            0.0,
+            1.5,
+        )?;
+    } else {
+        check_range("Trim width", settings.trim_width_mm, 20.0, 1000.0)?;
+        check_range("Trim height", settings.trim_height_mm, 20.0, 1000.0)?;
+        check_range("Caliper", settings.caliper_mm(), 0.02, 2.0)?;
+        check_range("Sewing swell", settings.swell_percent, 0.0, 100.0)?;
+        check_count("Sheet count", settings.sheet_count, 1, 10_000)?;
+        check_count("Signature count", settings.signature_count, 1, 1_000)?;
+    }
+
+    let spine = settings.effective_spine_width_mm();
     if spine <= 0.0 || !spine.is_finite() {
-        return Err("The calculated spine width must be greater than zero.".to_string());
+        return Err("The spine width must be greater than zero.".to_string());
     }
 
     match settings.style {
@@ -547,8 +687,8 @@ fn build_softcover(settings: &CoverSettings, spine: f64) -> Result<CoverGeometry
     } else {
         0.0
     };
-    let trim_width = settings.trim_width_mm;
-    let trim_height = settings.trim_height_mm;
+    let trim_width = settings.effective_trim_width_mm();
+    let trim_height = settings.effective_trim_height_mm();
     let full_width = trim_width * 2.0 + spine + bleed * 2.0;
     let full_height = trim_height + bleed * 2.0;
     let back_panel = RectMm::new(bleed, bleed, trim_width, trim_height);
@@ -655,8 +795,8 @@ fn build_hardcover(settings: &CoverSettings, spine: f64) -> Result<CoverGeometry
     check_range("Bookcloth turn-in", settings.turn_in_mm, 0.0, 50.0)?;
     check_range("Gesso panel margin", settings.gesso_margin_mm, 0.0, 500.0)?;
 
-    let trim_width = settings.trim_width_mm;
-    let trim_height = settings.trim_height_mm;
+    let trim_width = settings.effective_trim_width_mm();
+    let trim_height = settings.effective_trim_height_mm();
     let squares = settings.squares_mm;
     let hinge = settings.hinge_gap_mm;
     let turn_in = settings.turn_in_mm;
@@ -1019,5 +1159,160 @@ mod tests {
         close(TemplateSheet::LetterLandscape.size_mm().1, 215.9);
         close(TemplateSheet::TabloidLandscape.size_mm().0, 431.8);
         close(TemplateSheet::TabloidLandscape.size_mm().1, 279.4);
+    }
+
+    #[test]
+    fn measured_softcover_applies_wrap_allowances_and_bypasses_spine_formula() {
+        let settings = CoverSettings {
+            style: CoverStyle::Softcover,
+            text_block_mode: TextBlockMode::Measured,
+            measured_width_mm: 150.0,
+            measured_height_mm: 230.0,
+            measured_spine_mm: 20.0,
+            fore_edge_allowance_mm: 1.5,
+            spine_wrap_allowance_mm: 0.4,
+            sheet_count: 0,
+            swell_percent: 500.0,
+            softcover_bleed: true,
+            softcover_bleed_mm: 3.0,
+            ..CoverSettings::default()
+        };
+        assert_eq!(settings.measured_block_mm(), Some((150.0, 230.0, 20.0)));
+        close(settings.effective_trim_width_mm(), 151.5);
+        close(settings.effective_trim_height_mm(), 230.0);
+        close(settings.effective_spine_width_mm(), 20.4);
+
+        let geometry = settings.build_geometry().expect("measured softcover");
+        close(geometry.trim_width_mm, 151.5);
+        close(geometry.trim_height_mm, 230.0);
+        close(geometry.spine_width_mm, 20.4);
+        close(geometry.full_width_mm, 2.0 * 151.5 + 20.4 + 6.0);
+        close(geometry.full_height_mm, 236.0);
+        close(geometry.back_panel.width, 151.5);
+        close(geometry.front_panel.width, 151.5);
+        close(geometry.spine_panel.width, 20.4);
+        close(
+            (geometry.score_lines[1].a.x - geometry.score_lines[0].a.x).abs(),
+            20.4,
+        );
+        let piece = |name: &str| {
+            geometry
+                .pieces
+                .iter()
+                .find(|piece| piece.name == name)
+                .expect("piece")
+        };
+        close(piece("Full Wrap").width_mm, geometry.full_width_mm);
+        close(piece("Spine Panel").width_mm, 20.4);
+
+        let mut changed = settings;
+        changed.sheet_count = 8_888;
+        changed.swell_percent = 99.0;
+        changed.paper = TextPaper::Bond28;
+        let changed_geometry = changed.build_geometry().expect("still measured");
+        close(changed_geometry.full_width_mm, geometry.full_width_mm);
+        close(changed_geometry.full_height_mm, geometry.full_height_mm);
+        close(changed_geometry.spine_width_mm, geometry.spine_width_mm);
+    }
+
+    #[test]
+    fn measured_hardcover_uses_measured_block_and_editable_squares() {
+        let settings = CoverSettings {
+            style: CoverStyle::Hardcover,
+            text_block_mode: TextBlockMode::Measured,
+            measured_width_mm: 150.0,
+            measured_height_mm: 230.0,
+            measured_spine_mm: 20.0,
+            fore_edge_allowance_mm: 3.0,
+            spine_wrap_allowance_mm: 1.5,
+            board: BoardPreset::Pt60,
+            squares_mm: 3.5,
+            hinge_gap_mm: 7.0,
+            turn_in_mm: 18.0,
+            ..CoverSettings::default()
+        };
+        let geometry = settings.build_geometry().expect("measured hardcover");
+        close(geometry.trim_width_mm, 150.0);
+        close(geometry.trim_height_mm, 230.0);
+        close(geometry.spine_width_mm, 20.0);
+        close(geometry.board_thickness_mm, 1.5);
+        close(geometry.squares_mm, 3.5);
+        close(geometry.back_panel.width, 145.0);
+        close(geometry.back_panel.height, 237.0);
+        close(geometry.spine_panel.width, 23.0);
+        close(geometry.spine_panel.height, 237.0);
+        close(geometry.full_width_mm, 363.0);
+        close(geometry.full_height_mm, 273.0);
+        let piece = |name: &str| {
+            geometry
+                .pieces
+                .iter()
+                .find(|piece| piece.name == name)
+                .expect("piece")
+        };
+        close(piece("Front Board").width_mm, 145.0);
+        close(piece("Spine Strip").width_mm, 23.0);
+        close(piece("Full Cloth Wrap").width_mm, 363.0);
+
+        let mut squares_three = settings;
+        squares_three.squares_mm = 3.0;
+        let geometry_three = squares_three.build_geometry().expect("squares 3 mm");
+        close(geometry_three.back_panel.width, 144.5);
+        close(geometry_three.back_panel.height, 236.0);
+        close(geometry_three.spine_panel.width, 23.0);
+    }
+
+    #[test]
+    fn older_cover_settings_default_measured_fields_and_allowances() {
+        let mut value = serde_json::to_value(CoverSettings::default()).expect("serialize");
+        let object = value.as_object_mut().expect("cover settings object");
+        for key in [
+            "text_block_mode",
+            "measured_width_mm",
+            "measured_height_mm",
+            "measured_spine_mm",
+            "fore_edge_allowance_mm",
+            "spine_wrap_allowance_mm",
+        ] {
+            object.remove(key);
+        }
+        let loaded: CoverSettings = serde_json::from_value(value).expect("deserialize");
+        assert_eq!(loaded.text_block_mode, TextBlockMode::Calculated);
+        assert!(!loaded.is_measured_block());
+        close(loaded.measured_width_mm, 148.0);
+        close(loaded.measured_height_mm, 210.0);
+        close(loaded.measured_spine_mm, 13.8);
+        close(loaded.fore_edge_allowance_mm, 1.5);
+        close(loaded.spine_wrap_allowance_mm, 0.4);
+
+        let measured = CoverSettings {
+            text_block_mode: TextBlockMode::Measured,
+            measured_width_mm: 152.4,
+            measured_height_mm: 228.6,
+            measured_spine_mm: 18.25,
+            fore_edge_allowance_mm: 2.25,
+            spine_wrap_allowance_mm: 0.8,
+            template_sheet: TemplateSheet::LegalPortrait,
+            print_sheet: PrintSheet::LegalLandscape,
+            ..CoverSettings::default()
+        };
+        let json = serde_json::to_string(&measured).expect("serialize measured");
+        let round_trip: CoverSettings = serde_json::from_str(&json).expect("deserialize measured");
+        assert_eq!(round_trip, measured);
+    }
+
+    #[test]
+    fn template_and_print_sheets_include_us_legal_orientations() {
+        assert_eq!(TemplateSheet::LegalPortrait.size_mm(), (215.9, 355.6));
+        assert_eq!(TemplateSheet::LegalLandscape.size_mm(), (355.6, 215.9));
+        assert_eq!(PrintSheet::LegalPortrait.size_mm(), Some((215.9, 355.6)));
+        assert_eq!(PrintSheet::LegalLandscape.size_mm(), Some((355.6, 215.9)));
+        assert_eq!(PrintSheet::LetterLandscape.size_mm(), Some((279.4, 215.9)));
+        assert_eq!(PrintSheet::ALL.len(), 5);
+        assert_eq!(TemplateSheet::ALL.len(), 6);
+        assert_eq!(PrintSheet::CoverSize.label(), "Cover size");
+        assert_eq!(PrintSheet::LetterLandscape.label(), "US Letter · landscape");
+        assert_eq!(PrintSheet::LegalPortrait.label(), "US Legal · portrait");
+        assert_eq!(PrintSheet::LegalLandscape.label(), "US Legal · landscape");
     }
 }

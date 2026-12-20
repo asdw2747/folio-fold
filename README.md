@@ -56,12 +56,16 @@ The Linux and static-CRT Windows executables are single-file, self-contained bin
 - Three-stage **Typeset Studio / Imposition / Cover & Case Studio** switcher. The text-block plan and separate-signature export workflow stay intact.
 - **Automatic Typeset sync** of title, subtitle, author, trim, leaf count, signature count, and spine thickness, plus automatic PDF sync for external interiors.
 - **Automatic PDF sync** of trimmed page width/height, leaf count, and signature count, with manual standalone entry when no PDF is loaded or sync is disabled.
+- **Measured Physical Text Block mode** (post-trim): segmented **Calculated / Preset** and **Measured Text Block** modes at the top of the source card. Enter measured width, height, and spine directly to bypass leaves × caliper × swell calculations.
+  - Softcover measured mode applies editable wrap allowances: default `+1.5 mm` fore-edge allowance to each panel (`0.0–3.0 mm`) and default `+0.4 mm` spine-fold allowance to the measured spine (`0.0–1.5 mm`).
+  - Hardcover measured mode uses the measured block directly with the editable **Cover squares** overhang and spine strip `measured_spine + 2 × board_thickness_mm`.
+  - The cover summary reports both the **Measured Block** and **Adjusted Wrap** dimensions.
 - **Paper stock and sewing swell calculator**:
   - `20 lb short-grain` preset at `0.10 mm/sheet`.
   - `24 lb` at `0.12 mm/sheet`, `28 lb` at `0.14 mm/sheet`, and custom caliper.
   - Standalone percentage swell, default `8%`.
   - Typeset-synced millimetre swell: `leaves × caliper + swell_mm`.
-  - Exact spine width for either model.
+  - Exact spine width for either model (bypassed while Measured Text Block mode is active).
 - **Cardstock Drawn-On Softcover**:
   - Exact full-wrap width and height.
   - Optional trim bleed, default `3.0 mm`.
@@ -85,9 +89,9 @@ The Linux and static-CRT Windows executables are single-file, self-contained bin
   - Spine titles rasterized with `ab_glyph` and the bundled `epaint_default_fonts` Ubuntu Light face.
 - **Print exports**:
   - **1:1 Cutting & Scoring Template PDF** with registration marks, solid cut lines, dashed score/fold lines, border guides, and a cut-dimension footer.
-  - Automatic tiling across US Letter or US Tabloid sheets, with configurable margin and overlap, when the unfolded case is larger than one sheet.
-  - **Print-Ready Cover / Jacket PDF** at the flat cover size, optionally placed on US Letter or US Legal portrait sheets with automatic 90° rotation.
-  - Optional **Trim & Score Marks** in the white margin outside the bleed: corner crop pairs, spine score ticks, center spine alignment ticks, hardcover hinge/spine ticks, and 45° board-corner miter guides.
+  - Automatic tiling across US Letter, US Legal, or US Tabloid sheets in portrait or landscape, with configurable margin and overlap, when the unfolded case is larger than one sheet.
+  - **Print-Ready Cover / Jacket PDF** at the flat cover size plus mark margin, or placed on US Letter or US Legal sheets in portrait or landscape with automatic 90° rotation.
+  - Optional **Trim & Score Marks** in the white margin outside the bleed: corner crop pairs, spine score ticks, center spine alignment ticks, hardcover hinge/spine ticks, and 45° board-corner miter guides. Marks adapt per edge to tight sheet margins (shortening inset down to `0.4 mm` or hiding ticks when no white margin remains) and the export panel warns when clearance is below `3.0 mm`.
   - **300 DPI PNG** with a `pHYs` chunk of `11811 px/m`, suitable for direct cardstock or cover-wrap printing.
   - Atomic output replacement and background cover rendering.
 
@@ -194,7 +198,7 @@ cargo build --release
 The result is:
 
 ```text
-dist/FolioFold-1.3.2-x86_64.AppImage
+dist/FolioFold-1.3.3-x86_64.AppImage
 ```
 
 The AppImage bundles the executable, desktop entry, application icon, license, third-party notices, and license texts. It requires a Linux system with X11 or Wayland plus OpenGL, and the glibc version of the build host.
@@ -250,12 +254,12 @@ The Windows build embeds the FolioFold application icon and version metadata as 
 
 ### Cover & Case Studio workflow
 
-1. Load the interior PDF; the cover studio automatically reads the trimmed page size, sheet count, and signature count. Disable **Sync from PDF** to enter a standalone size.
-2. Choose the paper stock or enter a measured caliper, then set the sewing swell.
+1. Load the interior PDF; the cover studio automatically reads the trimmed page size, sheet count, and signature count. Disable **Sync from PDF** to enter a standalone size, or switch to **Measured Text Block** to enter post-trim physical width, height, and spine dimensions with softcover wrap allowances.
+2. In Calculated mode, choose the paper stock or enter a measured caliper, then set the sewing swell. Measured mode bypasses this formula.
 3. Choose **Cardstock Drawn-On Softcover** or **Hardcover Case** and adjust bleed, board, squares, hinge, turn-in, and gesso settings.
 4. Load front/back artwork and set the spine title, direction, alignment, and colour.
 5. Verify the blueprint dimensions against a test print.
-6. Export the **Cutting & Scoring Template PDF** for cutting and scoring guides. If the flat cover does not fit one sheet, FolioFold tiles it at 1:1 across Letter or Tabloid pages with registration marks and overlap.
+6. Export the **Cutting & Scoring Template PDF** for cutting and scoring guides. If the flat cover does not fit one sheet, FolioFold tiles it at 1:1 across Letter, Legal, or Tabloid pages with registration marks and overlap.
 7. Export the **Print-Ready Cover PDF** or **300 DPI PNG** for the final cardstock or bookcloth print.
 
 ### Print check
@@ -299,11 +303,14 @@ The test suite covers:
 - end-to-end synthetic PDF imposition through `lopdf`, verifying valid output structure, exact output page counts, Form XObject preservation, image XObject preservation, page-label coverage, source-change warnings, cancellation, and separate front/back files
 - source/front/back path collision rejection before any output is written
 - cover spine math for 20 lb short-grain, 24 lb, 28 lb, and custom calipers, including sewing swell
+- measured text block softcover wrap-allowance math and hardcover board/spine-strip geometry, including formula bypass
 - softcover full-wrap dimensions, dual crease placement, and bleed/no-bleed variants
 - hardcover board, spine-strip, hinge, squares, turn-in, and full-cloth dimensions
 - centred gesso panel geometry and invalid board/spine validation
-- 1:1 template PDF tiling across Letter/Tabloid pages, exact sheet MediaBox sizes, and registration/cut-list content
-- print PDF page dimensions and embedded raster dimensions
+- 1:1 template PDF tiling across Letter/Legal/Tabloid pages, exact sheet MediaBox sizes, and registration/cut-list content
+- US Legal print-sheet portrait/landscape layout, automatic 90° rotation, and rotation-aware edge margins
+- print PDF page dimensions, embedded raster dimensions, and adaptive trim-mark inset clamping/shortening
+- backward-compatible `.folio` cover-settings deserialization plus measured-mode and US Legal preset round trips
 - 300 DPI PNG pixel dimensions and `pHYs` = `11811` px/m
 - JPEG XL decoding through `jxl-oxide`, including a committed `.jxl` fixture; PNG/JPEG/WebP share the same `image` decode path
 - JPEG EXIF orientation, oversized/empty image rejection, and cover-art limits

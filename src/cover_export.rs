@@ -16,7 +16,8 @@ use crate::cover_calc::{
     DPI_300, PX_PER_METER_300_DPI,
 };
 use crate::cover_marks::{
-    mark_segments, MarkSegment, MARK_COLOR_RGB, MARK_MARGIN_MM, MARK_STROKE_PT,
+    mark_segments_with_margins, MarkMargins, MarkSegment, MARK_COLOR_RGB, MARK_MARGIN_MM,
+    MARK_STROKE_PT,
 };
 use crate::layout::PT_PER_MM;
 
@@ -70,6 +71,25 @@ pub struct PrintPageLayout {
 impl PrintPageLayout {
     pub fn is_sheet(&self, settings: &CoverSettings) -> bool {
         settings.print_sheet != PrintSheet::CoverSize
+    }
+
+    /// Available white margin around the full cover on each local cover edge,
+    /// after centering and accounting for 90-degree sheet rotation.
+    pub fn cover_margins_mm(&self, geometry: &CoverGeometry) -> MarkMargins {
+        let (used_width, used_height) = if self.rotated_90 {
+            (geometry.full_height_mm, geometry.full_width_mm)
+        } else {
+            (geometry.full_width_mm, geometry.full_height_mm)
+        };
+        let page_left = self.cover_x_mm.max(0.0);
+        let page_top = self.cover_y_mm.max(0.0);
+        let page_right = (self.page_width_mm - self.cover_x_mm - used_width).max(0.0);
+        let page_bottom = (self.page_height_mm - self.cover_y_mm - used_height).max(0.0);
+        if self.rotated_90 {
+            MarkMargins::new(page_right, page_bottom, page_left, page_top)
+        } else {
+            MarkMargins::new(page_top, page_right, page_bottom, page_left)
+        }
     }
 }
 
@@ -455,7 +475,8 @@ fn append_marks(
     layout: PrintPageLayout,
     page_height_pt: f64,
 ) -> Result<()> {
-    let segments = mark_segments(geometry, settings);
+    let segments =
+        mark_segments_with_margins(geometry, settings, layout.cover_margins_mm(geometry));
     if segments.is_empty() {
         return Ok(());
     }
@@ -1383,5 +1404,151 @@ mod tests {
         assert_eq!(dims.xppu, PX_PER_METER_300_DPI);
         assert_eq!(dims.yppu, PX_PER_METER_300_DPI);
         assert_eq!(dims.unit, png::Unit::Meter);
+    }
+
+    #[test]
+    fn legal_print_sheets_layout_upright_and_rotated() {
+        let base = CoverSettings {
+            style: CoverStyle::Softcover,
+            trim_width_mm: 120.0,
+            trim_height_mm: 190.0,
+            sheet_count: 50,
+            swell_percent: 0.0,
+            softcover_bleed: true,
+            softcover_bleed_mm: 3.0,
+            ..CoverSettings::default()
+        };
+        let geometry = base.build_geometry().expect("geometry");
+        close(geometry.full_width_mm, 251.0);
+        close(geometry.full_height_mm, 196.0);
+
+        let landscape = CoverSettings {
+            print_sheet: PrintSheet::LegalLandscape,
+            ..base
+        };
+        let layout = print_page_layout(&geometry, &landscape).expect("legal landscape layout");
+        assert!(!layout.rotated_90);
+        close(layout.page_width_mm, 355.6);
+        close(layout.page_height_mm, 215.9);
+        close(layout.cover_x_mm, (355.6 - 251.0) * 0.5);
+        close(layout.cover_y_mm, (215.9 - 196.0) * 0.5);
+        let margins = layout.cover_margins_mm(&geometry);
+        close(margins.top, 9.95);
+        close(margins.right, 52.3);
+        close(margins.bottom, 9.95);
+        close(margins.left, 52.3);
+
+        let portrait = CoverSettings {
+            print_sheet: PrintSheet::LegalPortrait,
+            ..base
+        };
+        let layout = print_page_layout(&geometry, &portrait).expect("legal portrait layout");
+        assert!(layout.rotated_90);
+        close(layout.page_width_mm, 215.9);
+        close(layout.page_height_mm, 355.6);
+        close(layout.cover_x_mm, (215.9 - 196.0) * 0.5);
+        close(layout.cover_y_mm, (355.6 - 251.0) * 0.5);
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("legal-portrait.pdf");
+        export_print_pdf(&geometry, &CoverArtwork::default(), &portrait, &path)
+            .expect("legal portrait export");
+        let boxes = page_boxes(&path);
+        close(boxes[0][2], 215.9 * PT_PER_MM);
+        close(boxes[0][3], 355.6 * PT_PER_MM);
+        let document = Document::load(&path).expect("load");
+        let page_id = *document.get_pages().values().next().expect("page id");
+        let content = document.get_page_content(page_id);
+        let content = String::from_utf8_lossy(&content);
+        assert!(content.contains("q\n0 -"));
+
+        let letter_landscape = CoverSettings {
+            print_sheet: PrintSheet::LetterLandscape,
+            ..base
+        };
+        let layout = print_page_layout(&geometry, &letter_landscape).expect("letter landscape");
+        assert!(!layout.rotated_90);
+        close(layout.page_width_mm, 279.4);
+        close(layout.page_height_mm, 215.9);
+    }
+
+    #[test]
+    fn legal_template_sheets_tile_and_export_exact_sheet_sizes() {
+        let base = CoverSettings {
+            style: CoverStyle::Softcover,
+            trim_width_mm: 100.0,
+            trim_height_mm: 140.0,
+            sheet_count: 50,
+            swell_percent: 0.0,
+            softcover_bleed: true,
+            softcover_bleed_mm: 3.0,
+            ..CoverSettings::default()
+        };
+        let geometry = base.build_geometry().expect("geometry");
+        close(geometry.full_width_mm, 211.0);
+        close(geometry.full_height_mm, 146.0);
+
+        let landscape = CoverSettings {
+            template_sheet: TemplateSheet::LegalLandscape,
+            ..base
+        };
+        assert_eq!(template_page_count(&geometry, &landscape).unwrap(), 1);
+        let portrait = CoverSettings {
+            template_sheet: TemplateSheet::LegalPortrait,
+            ..base
+        };
+        assert_eq!(template_page_count(&geometry, &portrait).unwrap(), 2);
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let landscape_path = directory.path().join("legal-landscape-template.pdf");
+        let report = export_template_pdf(&geometry, &landscape, &landscape_path).expect("template");
+        assert_eq!(report.pages, 1);
+        let boxes = page_boxes(&landscape_path);
+        close(boxes[0][2], 355.6 * PT_PER_MM);
+        close(boxes[0][3], 215.9 * PT_PER_MM);
+
+        let portrait_path = directory.path().join("legal-portrait-template.pdf");
+        let report = export_template_pdf(&geometry, &portrait, &portrait_path).expect("template");
+        assert_eq!(report.pages, 2);
+        for media in page_boxes(&portrait_path) {
+            close(media[2], 215.9 * PT_PER_MM);
+            close(media[3], 355.6 * PT_PER_MM);
+        }
+    }
+
+    #[test]
+    fn rotated_sheet_margins_map_to_local_cover_edges() {
+        let settings = CoverSettings {
+            style: CoverStyle::Softcover,
+            trim_width_mm: 110.0,
+            trim_height_mm: 150.0,
+            sheet_count: 50,
+            swell_percent: 0.0,
+            print_sheet: PrintSheet::LetterPortrait,
+            ..CoverSettings::default()
+        };
+        let geometry = settings.build_geometry().expect("geometry");
+        let layout = print_page_layout(&geometry, &settings).expect("layout");
+        assert!(layout.rotated_90);
+        let margins = layout.cover_margins_mm(&geometry);
+        // Local top/bottom map to page right/left (29.95 mm); local left/right
+        // map to page top/bottom (24.2 mm) after the 90-degree rotation.
+        close(margins.top, (215.9 - geometry.full_height_mm) * 0.5);
+        close(margins.bottom, (215.9 - geometry.full_height_mm) * 0.5);
+        close(margins.left, (279.4 - geometry.full_width_mm) * 0.5);
+        close(margins.right, (279.4 - geometry.full_width_mm) * 0.5);
+        assert!((margins.top - margins.left).abs() > 1.0);
+    }
+
+    #[test]
+    fn cover_size_layout_reports_uniform_mark_margins() {
+        let (settings, geometry) = softcover();
+        let layout = print_page_layout(&geometry, &settings).expect("layout");
+        let margins = layout.cover_margins_mm(&geometry);
+        close(margins.top, crate::cover_marks::MARK_MARGIN_MM);
+        close(margins.right, crate::cover_marks::MARK_MARGIN_MM);
+        close(margins.bottom, crate::cover_marks::MARK_MARGIN_MM);
+        close(margins.left, crate::cover_marks::MARK_MARGIN_MM);
+        assert!(!layout.rotated_90);
     }
 }

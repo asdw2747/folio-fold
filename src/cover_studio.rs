@@ -116,6 +116,10 @@ impl CoverStudio {
     }
 
     pub fn sync_from_source(&mut self, source: Option<&SourceInfo>, plan: &ImpositionPlan) {
+        if self.settings.is_measured_block() {
+            self.source_synced = false;
+            return;
+        }
         if !self.settings.sync_from_pdf {
             self.source_synced = false;
             return;
@@ -196,15 +200,25 @@ impl CoverStudio {
             self.artwork.spine_text.text = title.clone();
         }
         self.last_synced_title = title;
-        self.source_synced = true;
-        self.pending_status = Some(format!(
-            "Typeset synced: {:.1} x {:.1} mm trim · {} pages · {} leaves · spine {:.2} mm",
-            self.settings.trim_width_mm,
-            self.settings.trim_height_mm,
-            document.total_pages,
-            self.settings.sheet_count,
-            self.settings.spine_width_mm()
-        ));
+        self.source_synced = !self.settings.is_measured_block();
+        if self.settings.is_measured_block() {
+            self.pending_status = Some(format!(
+                "Typeset metadata synced · measured {:.1} x {:.1} x {:.2} mm text block · {} pages",
+                self.settings.measured_width_mm,
+                self.settings.measured_height_mm,
+                self.settings.measured_spine_mm,
+                document.total_pages
+            ));
+        } else {
+            self.pending_status = Some(format!(
+                "Typeset synced: {:.1} x {:.1} mm trim · {} pages · {} leaves · spine {:.2} mm",
+                self.settings.trim_width_mm,
+                self.settings.trim_height_mm,
+                document.total_pages,
+                self.settings.sheet_count,
+                self.settings.spine_width_mm()
+            ));
+        }
     }
 
     /// Restore cover artwork paths from a project. The images are loaded one
@@ -230,6 +244,15 @@ impl CoverStudio {
     }
 
     pub fn swap_trim(&mut self) {
+        if self.settings.is_measured_block() {
+            mem::swap(
+                &mut self.settings.measured_width_mm,
+                &mut self.settings.measured_height_mm,
+            );
+            self.source_synced = false;
+            self.pending_status = Some("Measured width/height swapped.".to_string());
+            return;
+        }
         mem::swap(
             &mut self.settings.trim_width_mm,
             &mut self.settings.trim_height_mm,
@@ -602,6 +625,40 @@ mod tests {
         assert_eq!(studio.settings.trim_width_mm, 123.0);
         assert_eq!(studio.settings.trim_height_mm, 456.0);
         assert_eq!(studio.settings.sheet_count, 7);
+        assert!(!studio.source_synced);
+    }
+
+    #[test]
+    fn swapping_measured_trim_swaps_measured_dimensions() {
+        let mut studio = CoverStudio::default();
+        studio.settings.text_block_mode = crate::cover_calc::TextBlockMode::Measured;
+        studio.settings.measured_width_mm = 152.0;
+        studio.settings.measured_height_mm = 229.0;
+        studio.settings.sync_from_pdf = true;
+        studio.swap_trim();
+        assert_eq!(studio.settings.measured_width_mm, 229.0);
+        assert_eq!(studio.settings.measured_height_mm, 152.0);
+        assert_eq!(studio.settings.trim_width_mm, 148.0);
+        assert_eq!(studio.settings.trim_height_mm, 210.0);
+        assert!(studio.settings.sync_from_pdf);
+    }
+
+    #[test]
+    fn measured_mode_ignores_pdf_sync_dimensions() {
+        let source = test_source();
+        let plan = build_plan(BindingMode::Booklet, 4, 16, DuplexFlip::ShortEdge);
+        let mut studio = CoverStudio::default();
+        studio.settings.text_block_mode = crate::cover_calc::TextBlockMode::Measured;
+        studio.settings.sync_from_pdf = true;
+        studio.settings.measured_width_mm = 150.0;
+        studio.settings.measured_height_mm = 230.0;
+        studio.settings.measured_spine_mm = 20.0;
+        studio.sync_from_source(Some(&source), &plan);
+        assert_eq!(studio.settings.measured_width_mm, 150.0);
+        assert_eq!(studio.settings.measured_height_mm, 230.0);
+        assert_eq!(studio.settings.measured_spine_mm, 20.0);
+        assert_eq!(studio.settings.trim_width_mm, 148.0);
+        assert_eq!(studio.settings.trim_height_mm, 210.0);
         assert!(!studio.source_synced);
     }
 }

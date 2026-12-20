@@ -309,7 +309,7 @@ impl FolioFoldApp {
                 self.set_status(format!(
                     "Cover & Case Studio · {} · spine {:.2} mm",
                     self.cover.settings.style.label(),
-                    self.cover.settings.spine_width_mm()
+                    self.cover.settings.effective_spine_width_mm()
                 ));
             }
             WorkspaceMode::TextBlockImposition => {

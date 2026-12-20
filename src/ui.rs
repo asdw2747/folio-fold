@@ -161,20 +161,25 @@ pub fn header(app: &mut FolioFoldApp, ui: &mut egui::Ui) {
                 header_stat(ui, "BLANKS", &app.plan.blank_pages.to_string());
             }
             WorkspaceMode::CoverCaseStudio => {
-                header_stat(
-                    ui,
-                    "TRIM",
-                    &format!(
-                        "{:.0} x {:.0}",
-                        app.cover.settings.trim_width_mm, app.cover.settings.trim_height_mm
-                    ),
-                );
+                let settings = &app.cover.settings;
+                if let Some((width, height, _)) = settings.measured_block_mm() {
+                    header_stat(ui, "BLOCK", &format!("{width:.0} x {height:.0}"));
+                } else {
+                    header_stat(
+                        ui,
+                        "TRIM",
+                        &format!(
+                            "{:.0} x {:.0}",
+                            settings.trim_width_mm, settings.trim_height_mm
+                        ),
+                    );
+                }
                 header_stat(
                     ui,
                     "SPINE",
-                    &format!("{:.1} mm", app.cover.settings.spine_width_mm()),
+                    &format!("{:.1} mm", settings.effective_spine_width_mm()),
                 );
-                header_stat(ui, "LEAVES", &app.cover.settings.sheet_count.to_string());
+                header_stat(ui, "LEAVES", &settings.sheet_count.to_string());
             }
         }
 
@@ -182,7 +187,9 @@ pub fn header(app: &mut FolioFoldApp, ui: &mut egui::Ui) {
             let typeset_mode = app.workspace == WorkspaceMode::TypesetStudio;
             let cover_mode = app.workspace == WorkspaceMode::CoverCaseStudio;
             let cover_ready = cover_mode
-                && app.cover.geometry().is_ok()
+                && app.cover.geometry().ok().is_some_and(|geometry| {
+                    crate::cover_export::print_page_layout(&geometry, &app.cover.settings).is_ok()
+                })
                 && !app.cover.exporting
                 && app.cover.loading_art.is_none()
                 && !app.loading;
@@ -371,18 +378,28 @@ pub fn status_bar(app: &mut FolioFoldApp, ui: &mut egui::Ui) {
                     );
                 }
             } else if app.workspace == WorkspaceMode::CoverCaseStudio {
-                ui.label(
-                    RichText::new(format!(
+                let settings = &app.cover.settings;
+                let summary = if let Some((width, height, spine)) = settings.measured_block_mm() {
+                    format!(
+                        "{} · measured {:.1} x {:.1} x {:.2} mm · adjusted spine {:.2} mm · {} leaves",
+                        settings.style.short_label(),
+                        width,
+                        height,
+                        spine,
+                        settings.effective_spine_width_mm(),
+                        settings.sheet_count
+                    )
+                } else {
+                    format!(
                         "{} · trim {:.1} x {:.1} mm · spine {:.2} mm · {} leaves",
-                        app.cover.settings.style.short_label(),
-                        app.cover.settings.trim_width_mm,
-                        app.cover.settings.trim_height_mm,
-                        app.cover.settings.spine_width_mm(),
-                        app.cover.settings.sheet_count
-                    ))
-                    .size(8.5)
-                    .color(theme::FAINT),
-                );
+                        settings.style.short_label(),
+                        settings.trim_width_mm,
+                        settings.trim_height_mm,
+                        settings.effective_spine_width_mm(),
+                        settings.sheet_count
+                    )
+                };
+                ui.label(RichText::new(summary).size(8.5).color(theme::FAINT));
                 if app.cover.source_synced {
                     ui.separator();
                     ui.label(

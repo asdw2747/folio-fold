@@ -169,4 +169,87 @@ mod tests {
         assert!((loaded.cover.spine_title_padding_mm - 3.25).abs() < 1e-9);
         assert!(loaded.imposition.is_some());
     }
+
+    #[test]
+    fn older_project_files_default_measured_mode_fields() {
+        let mut project = FolioProject::new(
+            BookManuscript::blank(),
+            crate::typeset::TypesetSettings::default(),
+        );
+        project.cover.settings = Some(CoverSettings::default());
+        let mut value = serde_json::to_value(&project).expect("serialize project");
+        let settings = value
+            .get_mut("cover")
+            .and_then(|cover| cover.get_mut("settings"))
+            .and_then(|settings| settings.as_object_mut())
+            .expect("cover settings object");
+        for key in [
+            "text_block_mode",
+            "measured_width_mm",
+            "measured_height_mm",
+            "measured_spine_mm",
+            "fore_edge_allowance_mm",
+            "spine_wrap_allowance_mm",
+        ] {
+            settings.remove(key);
+        }
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("legacy.folio");
+        std::fs::write(
+            &path,
+            serde_json::to_vec_pretty(&value).expect("serialize legacy json"),
+        )
+        .expect("write legacy project");
+        let loaded = load(&path).expect("load legacy project");
+        let cover = loaded.cover.settings.expect("cover settings");
+        assert_eq!(
+            cover.text_block_mode,
+            crate::cover_calc::TextBlockMode::Calculated
+        );
+        assert!(!cover.is_measured_block());
+        assert!((cover.measured_width_mm - 148.0).abs() < 1e-9);
+        assert!((cover.measured_height_mm - 210.0).abs() < 1e-9);
+        assert!((cover.measured_spine_mm - 13.8).abs() < 1e-9);
+        assert!((cover.fore_edge_allowance_mm - 1.5).abs() < 1e-9);
+        assert!((cover.spine_wrap_allowance_mm - 0.4).abs() < 1e-9);
+    }
+
+    #[test]
+    fn project_round_trip_keeps_measured_block_and_legal_sheet_presets() {
+        let mut project = FolioProject::new(
+            BookManuscript::blank(),
+            crate::typeset::TypesetSettings::default(),
+        );
+        project.cover.settings = Some(CoverSettings {
+            style: CoverStyle::Hardcover,
+            text_block_mode: crate::cover_calc::TextBlockMode::Measured,
+            measured_width_mm: 152.4,
+            measured_height_mm: 228.6,
+            measured_spine_mm: 18.25,
+            fore_edge_allowance_mm: 2.25,
+            spine_wrap_allowance_mm: 0.8,
+            template_sheet: TemplateSheet::LegalLandscape,
+            print_sheet: crate::cover_calc::PrintSheet::LegalLandscape,
+            ..CoverSettings::default()
+        });
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("measured.folio");
+        save(&path, &project).expect("save");
+        let loaded = load(&path).expect("load");
+        let cover = loaded.cover.settings.expect("cover settings");
+        assert_eq!(
+            cover.text_block_mode,
+            crate::cover_calc::TextBlockMode::Measured
+        );
+        assert!((cover.measured_width_mm - 152.4).abs() < 1e-9);
+        assert!((cover.measured_height_mm - 228.6).abs() < 1e-9);
+        assert!((cover.measured_spine_mm - 18.25).abs() < 1e-9);
+        assert!((cover.fore_edge_allowance_mm - 2.25).abs() < 1e-9);
+        assert!((cover.spine_wrap_allowance_mm - 0.8).abs() < 1e-9);
+        assert_eq!(cover.template_sheet, TemplateSheet::LegalLandscape);
+        assert_eq!(
+            cover.print_sheet,
+            crate::cover_calc::PrintSheet::LegalLandscape
+        );
+    }
 }

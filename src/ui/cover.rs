@@ -9,10 +9,10 @@ use crate::app::FolioFoldApp;
 use crate::cover_art::{artwork_panel, SpineTextAlign, SpineTextDirection, SPINE_FONT_NAME};
 use crate::cover_calc::{
     BoardPreset, CoverGeometry, CoverStyle, LineKind, PointMm, PrintSheet, RectMm, TemplateSheet,
-    TextPaper, DPI_300,
+    TextBlockMode, TextPaper, DPI_300,
 };
-use crate::cover_export::CoverExportKind;
-use crate::cover_marks;
+use crate::cover_export::{print_page_layout, CoverExportKind};
+use crate::cover_marks::{self, MarkMargins, TIGHT_MARGIN_WARNING_MM};
 use crate::cover_studio::ArtSlot;
 use crate::theme;
 
@@ -85,6 +85,34 @@ fn source_card(app: &mut FolioFoldApp, ui: &mut Ui) {
         )
     });
     card(ui, |ui| {
+        ui.label(
+            RichText::new("TEXT BLOCK SIZING")
+                .strong()
+                .size(8.0)
+                .color(theme::FAINT),
+        );
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for mode in TextBlockMode::ALL {
+                let selected = app.cover.settings.text_block_mode == mode;
+                if selectable_chip(ui, selected, mode.label()) {
+                    app.cover.settings.text_block_mode = mode;
+                    if mode == TextBlockMode::Measured {
+                        app.cover.source_synced = false;
+                    }
+                }
+            }
+        });
+        let measured = app.cover.settings.is_measured_block();
+        if measured {
+            ui.label(
+                RichText::new("Measured Text Block (post-trim physical ruler dimensions)")
+                    .size(8.0)
+                    .color(theme::FAINT),
+            );
+        }
+        ui.add_space(4.0);
+
         if let Some((title, path, pages, uniform)) = details {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("PDF").strong().size(9.0).color(theme::ACCENT));
@@ -124,125 +152,224 @@ fn source_card(app: &mut FolioFoldApp, ui: &mut Ui) {
                     .color(theme::MUTED),
             );
         }
-
         ui.add_space(4.0);
-        let mut sync = app.cover.settings.sync_from_pdf;
-        if ui
-            .checkbox(
-                &mut sync,
-                RichText::new("Sync trim, sheets & signatures from PDF").size(9.0),
-            )
-            .changed()
-        {
-            app.cover.settings.sync_from_pdf = sync;
-            if sync {
-                app.sync_cover_from_source();
-            } else {
-                app.cover.source_synced = false;
+
+        if measured {
+            labeled_mm_row(
+                ui,
+                "Measured width",
+                &mut app.cover.settings.measured_width_mm,
+                10.0,
+                1000.0,
+            );
+            labeled_mm_row(
+                ui,
+                "Measured height",
+                &mut app.cover.settings.measured_height_mm,
+                10.0,
+                1000.0,
+            );
+            labeled_mm_row(
+                ui,
+                "Measured spine",
+                &mut app.cover.settings.measured_spine_mm,
+                0.1,
+                200.0,
+            );
+            match app.cover.settings.style {
+                CoverStyle::Softcover => {
+                    labeled_mm_row(
+                        ui,
+                        "Fore-edge wrap",
+                        &mut app.cover.settings.fore_edge_allowance_mm,
+                        0.0,
+                        3.0,
+                    );
+                    labeled_mm_row(
+                        ui,
+                        "Spine fold wrap",
+                        &mut app.cover.settings.spine_wrap_allowance_mm,
+                        0.0,
+                        1.5,
+                    );
+                    let settings = &app.cover.settings;
+                    ui.label(
+                        RichText::new(format!(
+                            "Adjusted panel {:.1} × {:.1} mm · effective spine {:.2} mm (fore-edge +{:.1} mm, spine +{:.1} mm).",
+                            settings.effective_trim_width_mm(),
+                            settings.effective_trim_height_mm(),
+                            settings.effective_spine_width_mm(),
+                            settings.fore_edge_allowance_mm,
+                            settings.spine_wrap_allowance_mm
+                        ))
+                        .size(8.0)
+                        .color(theme::ACCENT),
+                    );
+                }
+                CoverStyle::Hardcover => {
+                    let settings = &app.cover.settings;
+                    let strip = settings.measured_spine_mm + 2.0 * settings.board_thickness_mm();
+                    ui.label(
+                        RichText::new(format!(
+                            "Measured dimensions apply directly. Cover squares ({:.1} mm, editable in Cover style) set the board overhang; spine strip = {:.2} + 2 × {:.2} = {:.2} mm.",
+                            settings.squares_mm,
+                            settings.measured_spine_mm,
+                            settings.board_thickness_mm(),
+                            strip
+                        ))
+                        .size(8.0)
+                        .color(theme::ACCENT),
+                    );
+                }
             }
-        }
-        let synced = app.cover.settings.sync_from_pdf && app.source.is_some();
-        if synced {
+            ui.label(
+                RichText::new(
+                    "Leaves × caliper × swell is bypassed. PDF trim and sheet sync is paused while Measured mode is active.",
+                )
+                .size(8.0)
+                .color(theme::FAINT),
+            );
+            ui.add_space(2.0);
             ui.horizontal(|ui| {
-                badge(ui, "SYNCED", Color32::from_rgb(24, 46, 45), theme::ACCENT);
-                ui.label(
-                    RichText::new(format!(
-                        "{:.1} x {:.1} mm trim · {} leaves · {} signature{}",
-                        app.cover.settings.trim_width_mm,
-                        app.cover.settings.trim_height_mm,
-                        app.cover.settings.sheet_count,
-                        app.cover.settings.signature_count,
-                        if app.cover.settings.signature_count == 1 {
-                            ""
-                        } else {
-                            "s"
-                        }
-                    ))
-                    .size(8.5)
-                    .color(theme::MUTED),
-                );
-                if !app.cover.artwork.front_title.is_empty() {
-                    ui.label(
-                        RichText::new(format!("Title: {}", app.cover.artwork.front_title))
-                            .size(8.5)
-                            .color(theme::TEXT),
-                    );
-                }
-                if !app.cover.artwork.front_subtitle.is_empty() {
-                    ui.label(
-                        RichText::new(format!("Subtitle: {}", app.cover.artwork.front_subtitle))
-                            .size(8.0)
-                            .color(theme::MUTED),
-                    );
-                }
-                if !app.cover.artwork.front_author.is_empty() {
-                    ui.label(
-                        RichText::new(format!("Author: {}", app.cover.artwork.front_author))
-                            .size(8.0)
-                            .color(theme::MUTED),
-                    );
+                if ui
+                    .add(egui::Button::new(RichText::new("Swap W / H").size(9.0)))
+                    .clicked()
+                {
+                    app.cover.swap_trim();
                 }
             });
         } else {
-            labeled_mm_row(
-                ui,
-                "Trim width",
-                &mut app.cover.settings.trim_width_mm,
-                20.0,
-                1000.0,
-            );
-            labeled_mm_row(
-                ui,
-                "Trim height",
-                &mut app.cover.settings.trim_height_mm,
-                20.0,
-                1000.0,
-            );
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Leaves").size(9.0).color(theme::MUTED));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add(
-                        egui::DragValue::new(&mut app.cover.settings.sheet_count)
-                            .range(1..=10_000)
-                            .speed(1.0),
+            let mut sync = app.cover.settings.sync_from_pdf;
+            if ui
+                .checkbox(
+                    &mut sync,
+                    RichText::new("Sync trim, sheets & signatures from PDF").size(9.0),
+                )
+                .changed()
+            {
+                app.cover.settings.sync_from_pdf = sync;
+                if sync {
+                    app.sync_cover_from_source();
+                } else {
+                    app.cover.source_synced = false;
+                }
+            }
+            let synced = app.cover.settings.sync_from_pdf && app.source.is_some();
+            if synced {
+                ui.horizontal(|ui| {
+                    badge(ui, "SYNCED", Color32::from_rgb(24, 46, 45), theme::ACCENT);
+                    ui.label(
+                        RichText::new(format!(
+                            "{:.1} x {:.1} mm trim · {} leaves · {} signature{}",
+                            app.cover.settings.trim_width_mm,
+                            app.cover.settings.trim_height_mm,
+                            app.cover.settings.sheet_count,
+                            app.cover.settings.signature_count,
+                            if app.cover.settings.signature_count == 1 {
+                                ""
+                            } else {
+                                "s"
+                            }
+                        ))
+                        .size(8.5)
+                        .color(theme::MUTED),
                     );
+                    if !app.cover.artwork.front_title.is_empty() {
+                        ui.label(
+                            RichText::new(format!("Title: {}", app.cover.artwork.front_title))
+                                .size(8.5)
+                                .color(theme::TEXT),
+                        );
+                    }
+                    if !app.cover.artwork.front_subtitle.is_empty() {
+                        ui.label(
+                            RichText::new(format!(
+                                "Subtitle: {}",
+                                app.cover.artwork.front_subtitle
+                            ))
+                            .size(8.0)
+                            .color(theme::MUTED),
+                        );
+                    }
+                    if !app.cover.artwork.front_author.is_empty() {
+                        ui.label(
+                            RichText::new(format!("Author: {}", app.cover.artwork.front_author))
+                                .size(8.0)
+                                .color(theme::MUTED),
+                        );
+                    }
                 });
-            });
+            } else {
+                labeled_mm_row(
+                    ui,
+                    "Trim width",
+                    &mut app.cover.settings.trim_width_mm,
+                    20.0,
+                    1000.0,
+                );
+                labeled_mm_row(
+                    ui,
+                    "Trim height",
+                    &mut app.cover.settings.trim_height_mm,
+                    20.0,
+                    1000.0,
+                );
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Leaves").size(9.0).color(theme::MUTED));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut app.cover.settings.sheet_count)
+                                .range(1..=10_000)
+                                .speed(1.0),
+                        );
+                    });
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Signatures").size(9.0).color(theme::MUTED));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut app.cover.settings.signature_count)
+                                .range(1..=1_000)
+                                .speed(1.0),
+                        );
+                    });
+                });
+            }
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Signatures").size(9.0).color(theme::MUTED));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add(
-                        egui::DragValue::new(&mut app.cover.settings.signature_count)
-                            .range(1..=1_000)
-                            .speed(1.0),
-                    );
-                });
+                if ui
+                    .add_enabled(
+                        app.source.is_some(),
+                        egui::Button::new(RichText::new("Use loaded PDF").size(9.0)),
+                    )
+                    .clicked()
+                {
+                    app.cover.settings.sync_from_pdf = true;
+                    app.sync_cover_from_source();
+                }
+                if ui
+                    .add(egui::Button::new(RichText::new("Swap W / H").size(9.0)))
+                    .clicked()
+                {
+                    app.cover.swap_trim();
+                }
             });
         }
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(
-                    app.source.is_some(),
-                    egui::Button::new(RichText::new("Use loaded PDF").size(9.0)),
-                )
-                .clicked()
-            {
-                app.cover.settings.sync_from_pdf = true;
-                app.sync_cover_from_source();
-            }
-            if ui
-                .add(egui::Button::new(RichText::new("Swap W / H").size(9.0)))
-                .clicked()
-            {
-                app.cover.swap_trim();
-            }
-        });
     });
 }
 
 fn paper_card(app: &mut FolioFoldApp, ui: &mut Ui) {
     section_title(ui, "Paper stock & swell", None);
     card(ui, |ui| {
+        if app.cover.settings.is_measured_block() {
+            ui.label(
+                RichText::new(
+                    "Measured Text Block mode bypasses the leaves × caliper × swell spine formula; the controls below are kept for Calculated mode.",
+                )
+                .size(8.0)
+                .color(theme::FAINT),
+            );
+            ui.add_space(3.0);
+        }
         ui.horizontal(|ui| {
             ui.label(RichText::new("Paper").size(9.0).color(theme::MUTED));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -324,23 +451,35 @@ fn paper_card(app: &mut FolioFoldApp, ui: &mut Ui) {
             });
         });
         let settings = &app.cover.settings;
-        let formula = match settings.spine_formula {
-            crate::cover_calc::SpineFormula::PercentSwell => format!(
-                "{} leaves × {:.3} mm × {:.2} swell = {:.2} mm spine",
-                settings.sheet_count,
-                settings.caliper_mm(),
-                1.0 + settings.swell_percent / 100.0,
-                settings.spine_width_mm()
-            ),
-            crate::cover_calc::SpineFormula::MillimeterSwell => format!(
-                "{} leaves × {:.3} mm + {:.2} mm swell = {:.2} mm spine",
-                settings.sheet_count,
-                settings.caliper_mm(),
-                settings.swell_mm,
-                settings.spine_width_mm()
-            ),
-        };
-        ui.label(RichText::new(formula).size(8.5).color(theme::ACCENT));
+        if settings.is_measured_block() {
+            ui.label(
+                RichText::new(format!(
+                    "Theoretical formula bypassed · measured spine {:.2} mm · wrap-adjusted {:.2} mm",
+                    settings.measured_spine_mm,
+                    settings.effective_spine_width_mm()
+                ))
+                .size(8.5)
+                .color(theme::ACCENT),
+            );
+        } else {
+            let formula = match settings.spine_formula {
+                crate::cover_calc::SpineFormula::PercentSwell => format!(
+                    "{} leaves × {:.3} mm × {:.2} swell = {:.2} mm spine",
+                    settings.sheet_count,
+                    settings.caliper_mm(),
+                    1.0 + settings.swell_percent / 100.0,
+                    settings.spine_width_mm()
+                ),
+                crate::cover_calc::SpineFormula::MillimeterSwell => format!(
+                    "{} leaves × {:.3} mm + {:.2} mm swell = {:.2} mm spine",
+                    settings.sheet_count,
+                    settings.caliper_mm(),
+                    settings.swell_mm,
+                    settings.spine_width_mm()
+                ),
+            };
+            ui.label(RichText::new(formula).size(8.5).color(theme::ACCENT));
+        }
         ui.label(
             RichText::new(format!(
                 "{} signatures · signature count is synced for reference",
@@ -402,10 +541,13 @@ fn style_card(app: &mut FolioFoldApp, ui: &mut Ui) {
                     );
                 }
                 ui.label(
-                    RichText::new(
+                    RichText::new(if app.cover.settings.is_measured_block() {
+                        "The wrap adds two measured panels and the effective spine. \
+                         Creases are drawn one wrap-adjusted spine apart."
+                    } else {
                         "The wrap adds two trim panels and the calculated spine. \
-                         Creases are drawn exactly one spine apart.",
-                    )
+                         Creases are drawn exactly one spine apart."
+                    })
                     .size(8.0)
                     .color(theme::FAINT),
                 );
@@ -476,10 +618,13 @@ fn style_card(app: &mut FolioFoldApp, ui: &mut Ui) {
                     );
                 }
                 ui.label(
-                    RichText::new(
+                    RichText::new(if app.cover.settings.is_measured_block() {
+                        "Measured block uses these Cover squares for board overhang. The spine \
+                         strip is measured spine + 2 × board thickness; cloth adds turn-in."
+                    } else {
                         "Board width subtracts the hinge gap and board thickness so the \
-                         spine strip stays centred. The cloth wrap adds turn-in on all sides.",
-                    )
+                         spine strip stays centred. The cloth wrap adds turn-in on all sides."
+                    })
                     .size(8.0)
                     .color(theme::FAINT),
                 );
@@ -557,7 +702,8 @@ fn artwork_card(app: &mut FolioFoldApp, ui: &mut Ui) {
             });
         });
         if !app.cover.artwork.spine_text.text.trim().is_empty()
-            && app.cover.settings.spine_width_mm() < app.cover.artwork.spine_text.size_mm * 1.25
+            && app.cover.settings.effective_spine_width_mm()
+                < app.cover.artwork.spine_text.size_mm * 1.25
         {
             ui.label(
                 RichText::new("Text is large for this spine width; it will auto-fit when printed.")
@@ -670,6 +816,68 @@ fn summary_card(app: &FolioFoldApp, ui: &mut Ui) {
     );
     match app.cover.geometry() {
         Ok(geometry) => {
+            if let Some((measured_width, measured_height, measured_spine)) =
+                app.cover.settings.measured_block_mm()
+            {
+                metric_tile(
+                    ui,
+                    "MEASURED BLOCK",
+                    &format!("{measured_width:.1} × {measured_height:.1} × {measured_spine:.2} mm"),
+                    theme::VIOLET,
+                );
+                ui.add_space(4.0);
+                metric_tile(
+                    ui,
+                    "ADJUSTED WRAP",
+                    &format!(
+                        "{:.1} × {:.1} mm",
+                        geometry.full_width_mm, geometry.full_height_mm
+                    ),
+                    theme::ACCENT,
+                );
+                ui.add_space(4.0);
+                ui.columns(2, |columns| match geometry.style {
+                    CoverStyle::Softcover => {
+                        metric_tile(
+                            &mut columns[0],
+                            "EFFECTIVE PANEL",
+                            &format!(
+                                "{:.1} × {:.1} mm",
+                                geometry.trim_width_mm, geometry.trim_height_mm
+                            ),
+                            theme::TEXT,
+                        );
+                        metric_tile(
+                            &mut columns[1],
+                            "EFFECTIVE SPINE",
+                            &format!("{:.2} mm", geometry.spine_width_mm),
+                            theme::VIOLET,
+                        );
+                    }
+                    CoverStyle::Hardcover => {
+                        metric_tile(
+                            &mut columns[0],
+                            "BOARD",
+                            &format!(
+                                "{:.1} × {:.1} mm",
+                                geometry.back_panel.width, geometry.back_panel.height
+                            ),
+                            theme::TEXT,
+                        );
+                        let strip = geometry
+                            .spine_strip
+                            .map(|strip| strip.width)
+                            .unwrap_or(geometry.spine_width_mm + 2.0 * geometry.board_thickness_mm);
+                        metric_tile(
+                            &mut columns[1],
+                            "SPINE STRIP",
+                            &format!("{strip:.2} mm"),
+                            theme::VIOLET,
+                        );
+                    }
+                });
+                return;
+            }
             ui.columns(2, |columns| {
                 metric_tile(
                     &mut columns[0],
@@ -833,6 +1041,10 @@ fn export_card(app: &mut FolioFoldApp, ui: &mut Ui) {
                 app.cover.settings.print_sheet = sheet;
             });
         });
+        let geometry = app.cover.geometry().ok();
+        let print_layout = geometry
+            .as_ref()
+            .map(|geometry| print_page_layout(geometry, &app.cover.settings));
         if app.cover.settings.include_trim_marks {
             ui.label(
                 RichText::new(
@@ -842,7 +1054,28 @@ fn export_card(app: &mut FolioFoldApp, ui: &mut Ui) {
                 .color(theme::FAINT),
             );
         }
-        let geometry = app.cover.geometry().ok();
+        if let (Some(geometry), Some(Ok(layout))) = (geometry.as_ref(), print_layout.as_ref()) {
+            if app.cover.settings.include_trim_marks {
+                let margins = layout.cover_margins_mm(geometry);
+                let min_margin = margins.min_margin();
+                if min_margin < TIGHT_MARGIN_WARNING_MM {
+                    ui.label(
+                        RichText::new(format!(
+                            "Tight sheet margin: {min_margin:.1} mm. Marks are shortened near the edge; use US Legal · portrait or reduce bleed for more clearance."
+                        ))
+                        .size(8.0)
+                        .color(theme::WARNING),
+                    );
+                }
+            }
+        }
+        if let Some(Err(error)) = print_layout.as_ref() {
+            ui.label(
+                RichText::new(error.to_string())
+                    .size(8.0)
+                    .color(theme::WARNING),
+            );
+        }
         let template_pages = app.cover.template_pages();
         let (pixel_width, pixel_height) = geometry
             .as_ref()
@@ -850,6 +1083,7 @@ fn export_card(app: &mut FolioFoldApp, ui: &mut Ui) {
             .unwrap_or((0, 0));
         let ready = !app.cover.exporting && app.cover.loading_art.is_none() && geometry.is_some();
         let template_ready = ready && template_pages.is_some();
+        let print_ready = ready && print_layout.as_ref().is_some_and(|layout| layout.is_ok());
         ui.add_space(4.0);
         let template_label = if app.cover.exporting {
             "Building cover export…"
@@ -887,7 +1121,7 @@ fn export_card(app: &mut FolioFoldApp, ui: &mut Ui) {
         ui.add_space(4.0);
         if ui
             .add_enabled(
-                ready,
+                print_ready,
                 egui::Button::new(RichText::new("Export Print-Ready Cover PDF").size(10.0))
                     .fill(Color32::from_rgb(24, 32, 44))
                     .stroke(Stroke::new(1.0, theme::ACCENT_DIM))
@@ -1234,16 +1468,23 @@ fn canvas_header(app: &mut FolioFoldApp, ui: &mut Ui) {
                 theme::MUTED
             },
         );
-        ui.label(
-            RichText::new(format!(
+        let settings = &app.cover.settings;
+        let summary = if settings.is_measured_block() {
+            format!(
+                "{:.1} × {:.1} mm measured · spine {:.2} mm",
+                settings.measured_width_mm,
+                settings.measured_height_mm,
+                settings.effective_spine_width_mm()
+            )
+        } else {
+            format!(
                 "{:.1} × {:.1} mm · spine {:.2} mm",
-                app.cover.settings.trim_width_mm,
-                app.cover.settings.trim_height_mm,
-                app.cover.settings.spine_width_mm()
-            ))
-            .size(8.5)
-            .color(theme::FAINT),
-        );
+                settings.trim_width_mm,
+                settings.trim_height_mm,
+                settings.effective_spine_width_mm()
+            )
+        };
+        ui.label(RichText::new(summary).size(8.5).color(theme::FAINT));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui
                 .add(
@@ -1370,7 +1611,10 @@ fn draw_trim_marks_preview(
         cover_marks::MARK_COLOR_RGB[2],
     );
     let stroke = Stroke::new(1.0, color);
-    for mark in cover_marks::mark_segments(geometry, settings) {
+    let margins = print_page_layout(geometry, settings)
+        .map(|layout| layout.cover_margins_mm(geometry))
+        .unwrap_or_else(|_| MarkMargins::default());
+    for mark in cover_marks::mark_segments_with_margins(geometry, settings, margins) {
         painter.line_segment([view.point(mark.a), view.point(mark.b)], stroke);
     }
 }
