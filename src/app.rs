@@ -179,6 +179,9 @@ pub struct FolioFoldApp {
     pub typeset_handoff_pending: bool,
     pub project_path: Option<PathBuf>,
     pub project_dirty: bool,
+    /// UI-only rotation index for the clickable version-pill Easter eggs.
+    /// This is intentionally not part of project state or undo history.
+    pub codename_quote_index: usize,
     pub selected_sheet: usize,
     pub side_view: SideView,
     pub selection: Option<PreviewSelection>,
@@ -227,6 +230,7 @@ impl FolioFoldApp {
             typeset_handoff_pending: false,
             project_path: None,
             project_dirty: false,
+            codename_quote_index: 0,
             selected_sheet: 0,
             side_view: SideView::Both,
             selection: None,
@@ -247,7 +251,7 @@ impl FolioFoldApp {
             typeset_export_rx: None,
             typeset_handoff_rx: None,
         };
-        app.push_log(format!("FolioFold {} ready", env!("CARGO_PKG_VERSION")));
+        app.push_log(format!("{} ready", crate::version::version_line()));
         if let Some(path) = startup_paths.first() {
             let extension = path
                 .extension()
@@ -766,6 +770,19 @@ impl FolioFoldApp {
 
     pub fn current_sheet(&self) -> Option<&crate::impose::PhysicalSheet> {
         self.plan.sheets.get(self.selected_sheet)
+    }
+
+    /// Current release-pill Easter egg quote. This is transient UI state and
+    /// never touches project dirty tracking or the typeset undo history.
+    pub fn codename_quote(&self) -> &'static str {
+        let index = self.codename_quote_index % crate::version::EASTER_EGG_QUOTES.len();
+        crate::version::EASTER_EGG_QUOTES[index]
+    }
+
+    /// Advance the release-pill Easter egg without marking the project dirty.
+    pub fn cycle_codename_quote(&mut self) {
+        let current = self.codename_quote_index % crate::version::EASTER_EGG_QUOTES.len();
+        self.codename_quote_index = crate::version::next_quote_index(current);
     }
 
     pub fn set_status(&mut self, status: impl Into<String>) {

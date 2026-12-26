@@ -2,6 +2,8 @@
 
 <p align="center"><img src="assets/icon.png" width="112" alt="FolioFold application icon"></p>
 
+**Current release:** FolioFold v1.3.4 "Cyclops"
+
 **FolioFold** is a native, cross-platform bookmaking suite for physical bindery work. Set a manuscript in **Typeset Studio**, send the shaped interior straight to **Imposition**, then carry its trim, page count, title metadata, and spine thickness into **Cover & Case Studio** — all in one desktop app.
 
 Built in pure Rust with `eframe` / `egui`, `cosmic-text`, `lopdf`, `jxl-oxide`, and `ttf-parser`. Typeset text is shaped and measured once, then written as real embedded-font PDF text. Imposed source pages are embedded as Form XObjects rather than rasterized: text stays text, fonts stay embedded, vector artwork stays vector, and images are copied losslessly. No external PDF, image, or font tools are used.
@@ -170,6 +172,19 @@ Front                                   Back
 
 Each physical sheet carries 16 book pages. A final octavo sheet is padded to 16 pages.
 
+## Release codenames
+
+FolioFold uses Debian-style X-Men character release codenames, starting with **Cyclops** for v1.3.4 and leading up to **Wolverine** for v2.0.0.
+
+```bash
+./target/release/folio-fold --version
+# FolioFold v1.3.4 "Cyclops"
+```
+
+In the GUI, the clickable version pill in the header shows `v1.3.4 "Cyclops"`. Hovering reveals a bookbinding + X-Men Easter egg quote, and clicking cycles to the next quote. Quote rotation is transient UI state and does not mark a project dirty or affect Typeset Studio undo history.
+
+See [CHANGELOG.md](CHANGELOG.md) for the release history and codename table.
+
 ## Build
 
 ### Requirements
@@ -184,6 +199,7 @@ Each physical sheet carries 16 book pages. A final octavo sheet is padded to 16 
 ```bash
 cargo build --release
 ./target/release/folio-fold
+./target/release/folio-fold --version
 ```
 
 ### Linux AppImage
@@ -198,7 +214,7 @@ cargo build --release
 The result is:
 
 ```text
-dist/FolioFold-1.3.3-x86_64.AppImage
+dist/FolioFold-1.3.4-x86_64.AppImage
 ```
 
 The AppImage bundles the executable, desktop entry, application icon, license, third-party notices, and license texts. It requires a Linux system with X11 or Wayland plus OpenGL, and the glibc version of the build host.

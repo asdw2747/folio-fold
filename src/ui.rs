@@ -117,12 +117,7 @@ pub fn header(app: &mut FolioFoldApp, ui: &mut egui::Ui) {
                         .size(23.0)
                         .color(theme::TEXT),
                 );
-                badge(
-                    ui,
-                    env!("CARGO_PKG_VERSION"),
-                    theme::ACCENT_DIM,
-                    theme::ACCENT,
-                );
+                version_pill(app, ui);
                 badge(
                     ui,
                     "MIT LICENSE",
@@ -317,6 +312,41 @@ pub fn header(app: &mut FolioFoldApp, ui: &mut egui::Ui) {
                 });
         });
     });
+}
+
+fn version_pill(app: &mut FolioFoldApp, ui: &mut egui::Ui) {
+    let response = ui.add(
+        egui::Button::new(
+            RichText::new(crate::version::version_badge())
+                .size(8.5)
+                .color(theme::ACCENT),
+        )
+        .fill(theme::ACCENT_DIM)
+        .stroke(Stroke::new(1.0, Color32::from_rgb(30, 104, 105)))
+        .corner_radius(6)
+        .min_size(Vec2::new(0.0, 18.0)),
+    );
+    let response = response.on_hover_ui(|ui| {
+        ui.label(
+            RichText::new(crate::version::version_line())
+                .strong()
+                .size(10.0)
+                .color(theme::TEXT),
+        );
+        ui.label(
+            RichText::new(app.codename_quote())
+                .size(9.0)
+                .color(theme::MUTED),
+        );
+        ui.label(
+            RichText::new("Click to cycle release notes.")
+                .size(8.0)
+                .color(theme::FAINT),
+        );
+    });
+    if response.clicked() {
+        app.cycle_codename_quote();
+    }
 }
 
 fn header_stat(ui: &mut egui::Ui, label: &str, value: &str) {

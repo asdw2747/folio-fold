@@ -13,5 +13,6 @@ pub mod project;
 pub mod theme;
 pub mod typeset;
 pub mod ui;
+pub mod version;
 
 pub use app::FolioFoldApp;

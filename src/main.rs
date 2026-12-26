@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
 use eframe::egui;
@@ -7,10 +8,19 @@ use folio_fold::app::{show_error_dialog, FolioFoldApp};
 use folio_fold::icon;
 
 fn main() {
+    let arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if arguments
+        .iter()
+        .any(|argument| is_version_flag(argument.as_os_str()))
+    {
+        print_version();
+        return;
+    }
+
     install_panic_hook();
 
-    let startup_paths: Vec<PathBuf> = std::env::args_os()
-        .skip(1)
+    let startup_paths: Vec<PathBuf> = arguments
+        .into_iter()
         .map(PathBuf::from)
         .filter(|path| {
             path.extension()
@@ -52,6 +62,30 @@ fn main() {
         eprintln!("{message}");
         show_error_dialog("FolioFold — Startup Error", &message);
         std::process::exit(1);
+    }
+}
+
+fn is_version_flag(argument: &OsStr) -> bool {
+    argument == "--version" || argument == "-V"
+}
+
+fn print_version() {
+    #[cfg(windows)]
+    attach_parent_console();
+    println!("{}", folio_fold::version::version_line());
+}
+
+#[cfg(windows)]
+fn attach_parent_console() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AttachConsole(process_id: u32) -> i32;
+    }
+    const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
+    // A release GUI-subsystem process has no console of its own. Attach to
+    // the invoking terminal so `folio-fold --version` can print there.
+    unsafe {
+        AttachConsole(ATTACH_PARENT_PROCESS);
     }
 }
 
